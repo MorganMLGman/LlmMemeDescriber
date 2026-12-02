@@ -11,6 +11,7 @@ from sqlmodel import Session, select
 
 from .constants import DUPLICATE_THRESHOLD
 from .models import Meme, Duplicate, DuplicateGroup, MemeDuplicateGroup
+from .search import add_meme_to_index, remove_memes_from_index
 from .storage import WebDavStorage
 
 logger = logging.getLogger(__name__)
@@ -316,6 +317,7 @@ def merge_duplicates(
             logger.debug("Failed to remove meme-group links for duplicates")
 
         # Delete duplicate Meme records and files
+        deleted_ids = [dup.id for dup in duplicates]
         for dup in duplicates:
             try:
                 storage.delete_file(dup.filename)
@@ -329,6 +331,8 @@ def merge_duplicates(
                 logger.exception("Failed to delete meme record %s", dup.filename)
 
         session.commit()
+        remove_memes_from_index(deleted_ids)
+        add_meme_to_index(primary)  # its keywords/description may have been merged
 
         # Cleanup: remove any duplicate groups that now have <=1 members
         try:

@@ -30,3 +30,19 @@ def test_login_with_wrong_password_is_rejected(client):
 
     assert response.status_code == 401
     assert "auth_token" not in client.cookies
+
+
+def test_browsers_are_sent_to_the_login_form_and_api_clients_get_a_plain_401(client):
+    client.cookies.clear()
+
+    page = client.get("/", follow_redirects=False)
+    api = client.get("/memes")
+
+    assert (page.status_code, page.headers["location"]) == (302, "/login")
+    assert api.status_code == 401 and "www-authenticate" not in api.headers   # no browser Basic dialog
+
+
+def test_curl_style_basic_authorization_header_works(client):
+    client.cookies.clear()
+
+    assert client.get("/memes", auth=("bob", "pw")).status_code == 200

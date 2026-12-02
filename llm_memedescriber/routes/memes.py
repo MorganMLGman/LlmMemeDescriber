@@ -15,7 +15,7 @@ from ..db import get_meme_by_filename
 from ..db_helpers import session_scope
 from ..media import aget_or_generate_preview
 from ..models import Meme
-from ..search import add_meme_to_index, search_memes as whoosh_search
+from ..search import add_meme_to_index, remove_meme_from_index, search_memes as whoosh_search
 from .deps import (audit, clean_filename, get_app_instance, get_engine, get_storage, limiter,
                    require_auth)
 from .schemas import UpdateMemeRequest
@@ -252,8 +252,10 @@ async def remove_meme(filename: str, request: Request, user_info: Dict = Depends
         with session_scope(engine) as session:
             m = session.exec(select(Meme).where(Meme.filename == filename)).first()
             if m:
+                meme_id = m.id
                 session.delete(m)
                 session.commit()
+                remove_meme_from_index(meme_id)
                 logger.info("Deleted %s from database by user %s", filename, user_info.get('sub'))
                 # Audit log
                 audit(engine, user_info, "DELETE_MEME", request=request, resource=filename, resource_type="meme")

@@ -159,16 +159,14 @@ def test_add_and_remove_meme_to_index(tmp_path):
     assert not any(r.get('id') == 1234 for r in res2)
 
 
-def test_rebuild_index_writer_cancel_on_exception(monkeypatch, caplog):
-    caplog.set_level('ERROR')
-    called = {}
-
+def _fake_fs(called):
     class FakeWriter:
-        def __init__(self):
+        def __init__(self, fail):
             self.cancel_called = False
-            self.added = []
+            self.fail = fail
         def add_document(self, **kwargs):
-            self.added.append(kwargs)
+            if self.fail:
+                raise RuntimeError('add fail')
         def commit(self):
             pass
         def cancel(self):
@@ -176,7 +174,7 @@ def test_rebuild_index_writer_cancel_on_exception(monkeypatch, caplog):
 
     class FakeIndex:
         def writer(self):
-            w = FakeWriter()
+            w = FakeWriter(called.get('fail', False))
             called['writer'] = w
             return w
 
@@ -185,8 +183,29 @@ def test_rebuild_index_writer_cancel_on_exception(monkeypatch, caplog):
             pass
         def create_index(self, schema):
             return FakeIndex()
+    return FakeFS
 
-    monkeypatch.setattr(search, 'FileStorage', FakeFS)
+
+def test_rebuild_index_writer_cancel_on_exception(monkeypatch, caplog):
+    caplog.set_level('ERROR')
+    called = {'fail': True}
+    monkeypatch.setattr(search, 'FileStorage', _fake_fs(called))
+
+    with create_in_memory_session() as sess:
+        sess.add(Meme(filename='a.png', description='x', status='filled'))
+        sess.commit()
+        with pytest.raises(RuntimeError):
+            search.rebuild_index(sess.get_bind())
+
+    assert called['writer'].cancel_called is True
+    assert any('Failed to rebuild index' in r.message for r in caplog.records)
+
+
+def test_rebuild_index_keeps_the_old_index_when_the_database_read_fails(monkeypatch, tmp_path, caplog):
+    caplog.set_level('ERROR')
+    idx = tmp_path / 'whooshidx'
+    monkeypatch.setattr(search, 'INDEX_DIR', str(idx))
+    search.add_meme_to_index(Meme(id=1, filename='old.png', description='precious', status='filled'))
 
     from contextlib import contextmanager
     @contextmanager
@@ -195,14 +214,38 @@ def test_rebuild_index_writer_cancel_on_exception(monkeypatch, caplog):
             def exec(self, *args, **kwargs):
                 raise RuntimeError('db fail')
         yield BadSession()
-
     monkeypatch.setattr(search, 'session_scope', fake_scope)
 
     with pytest.raises(RuntimeError):
         search.rebuild_index(object())
 
-    assert 'writer' in called and called['writer'].cancel_called is True
+    assert [r['filename'] for r in search.search_memes('precious')] == ['old.png']
     assert any('Failed to rebuild index' in r.message for r in caplog.records)
+
+
+def test_rebuild_index_does_not_hold_the_write_lock_while_reading_the_database(monkeypatch):
+    from contextlib import contextmanager
+    import threading
+    other_thread_could_lock = []
+
+    @contextmanager
+    def spying_scope(engine):
+        def try_lock():
+            got = search._write_lock.acquire(blocking=False)
+            if got:
+                search._write_lock.release()
+            other_thread_could_lock.append(got)
+        probe = threading.Thread(target=try_lock)
+        probe.start()
+        probe.join()
+        raise RuntimeError('stop after the check')
+        yield
+    monkeypatch.setattr(search, 'session_scope', spying_scope)
+
+    with pytest.raises(RuntimeError):
+        search.rebuild_index(object())
+
+    assert other_thread_could_lock == [True]
 
 
 def test_add_and_remove_meme_uses_open_index(tmp_path):

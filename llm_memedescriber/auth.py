@@ -179,14 +179,14 @@ class JWTManager:
         self.algorithm = "HS256"
     
     def create_token(self, user_id: str, token_jti: Optional[str] = None) -> str:
-        """Generate a new JWT token for API access."""
+        """Generate a new JWT. Every token gets a unique `jti` (iat/exp have one-second resolution, so without it two
+        logins of the same user within a second would be byte-identical); API tokens pass their own to find their DB row."""
         payload = {
             'sub': user_id,  # Subject (user ID)
             'iat': datetime.now(timezone.utc),
             'exp': datetime.now(timezone.utc) + timedelta(days=self.expiry_days),
+            'jti': token_jti or secrets.token_urlsafe(16),
         }
-        if token_jti:
-            payload['jti'] = token_jti  # JWT ID for token revocation tracking
         
         return jwt.encode(payload, self.secret, algorithm=self.algorithm)
     

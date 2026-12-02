@@ -42,14 +42,11 @@ def test_issued_token_is_accepted(client):
 
 
 def test_token_is_bound_to_the_session(client):
-    with Session(client.app.state.engine) as session:
-        session.add(BasicAuthUser(username="alice", password_hash=get_password_hasher().hash("pw")))
-        session.commit()
-    bobs_token = client.get("/api/csrf-token").json()["csrf_token"]
+    first_token = client.get("/api/csrf-token").json()["csrf_token"]
     client.cookies.clear()
-    client.post("/auth/basic-login", json={"username": "alice", "password": "pw"})
+    client.post("/auth/basic-login", json={"username": "bob", "password": "pw"})   # same user, new login, maybe the same second
 
-    assert _mutate(client, headers={"X-CSRF-Token": bobs_token}).status_code == 403
+    assert _mutate(client, headers={"X-CSRF-Token": first_token}).status_code == 403
     assert _mutate(client, headers={"X-CSRF-Token": client.get("/api/csrf-token").json()["csrf_token"]}).status_code == 200
 
 

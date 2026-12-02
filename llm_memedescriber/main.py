@@ -21,6 +21,7 @@ from .genai_client import get_client
 from .models import Meme
 from .preview_helpers import cleanup_orphaned_cache
 from .prompt import load_prompt
+from .search import add_meme_to_index, apply_index_update, prepare_index_update, remove_meme_from_index
 from .storage_helpers import compute_and_persist_phash
 from .storage_workers import build_storage
 
@@ -205,6 +206,8 @@ class App:
                         m.status = status
                     session.add(m)
                     session.commit()
+                    if status is not None:
+                        add_meme_to_index(m)  # the index stores the status
         except Exception:
             logger.exception("Failed to update meme attempt for %s", filename)
 
@@ -248,6 +251,7 @@ class App:
                         m.apply_description(desc)
                         session.add(m)
                         session.commit()
+                        add_meme_to_index(m)
 
                 if not self._db_operation_with_retry(save_to_db, max_retries=3):
                     logger.error("Failed to save description to DB for %s after retries", name)
@@ -293,6 +297,7 @@ class App:
                     if existing_mp4:
                         # MP4 already in DB - delete the MKV record, keep MP4
                         logger.info(f"MP4 {new_filename} already exists in DB - deleting duplicate MKV record")
+                        dropped_id = m.id
                         session.delete(m)
                     else:
                         # Update MKV record with new MP4 filename
@@ -306,6 +311,10 @@ class App:
                         session.add(m)
 
                     session.commit()
+                    if existing_mp4:
+                        remove_meme_from_index(dropped_id)
+                    else:
+                        add_meme_to_index(m)  # same id, new filename: replaces the stale document
 
             if not self._db_operation_with_retry(update_db_filename, max_retries=3):
                 logger.error("Failed to update database filename")
@@ -631,6 +640,7 @@ class App:
         try:
             entry_by_name = {e['name']: e for e in entries if not e.get('is_dir')}
             added: List[str] = []
+            changed: List[Meme] = []  # rows whose search-index entry must follow
             with session_scope(self.engine) as session:
                 rows = session.exec(select(Meme).where(Meme.filename.in_(to_add + to_remove))).all() if (to_add or to_remove) else []
                 row_by_name = {m.filename: m for m in rows}
@@ -643,6 +653,7 @@ class App:
                             existing.status, existing.attempts, existing.last_error = 'pending', 0, None
                             session.add(existing)
                             added.append(name)
+                            changed.append(existing)
                         continue
                     meme = Meme(filename=name, status='pending',
                                 source_url=f"{self.settings.webdav_url.rstrip('/')}/{self.settings.webdav_path.lstrip('/')}/{name}")
@@ -651,12 +662,17 @@ class App:
                         meme.created_at = created
                     session.add(meme)
                     added.append(name)
+                    changed.append(meme)
 
                 for name in to_remove:
                     if name in row_by_name:
                         row_by_name[name].status = 'removed'
                         session.add(row_by_name[name])
+                        changed.append(row_by_name[name])
+                session.flush()  # new rows get their ids
+                index_update = prepare_index_update(changed)  # read now: commit() expires the objects
                 session.commit()
+            apply_index_update(index_update)  # after the session: no DB connection is held while Whoosh writes
 
             self._compute_phashes(added)
         except Exception:

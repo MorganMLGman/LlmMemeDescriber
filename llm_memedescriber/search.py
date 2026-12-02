@@ -3,7 +3,8 @@
 import os
 import shutil
 import logging
-from typing import List
+import threading
+from typing import List, NamedTuple
 from whoosh.filedb.filestore import FileStorage
 from whoosh.fields import Schema, TEXT, ID, KEYWORD
 from whoosh.qparser import QueryParser, OrGroup
@@ -14,6 +15,10 @@ from .constants import INDEX_DIR
 from sqlmodel import select
 
 logger = logging.getLogger(__name__)
+
+# Whoosh allows one writer at a time (a second one fails with LockError), and the worker describes files in
+# several threads. One process owns the index, so a process-wide lock is enough.
+_write_lock = threading.RLock()
 
 def get_schema() -> Schema:
     """Define Whoosh schema for memes."""
@@ -43,98 +48,145 @@ def init_index() -> None:
 
 
 def rebuild_index(engine) -> None:
-    """Rebuild the search index from database."""
+    """Rebuild the search index from database.
+
+    The database is read first and the write lock is taken only afterwards, so the lock is never held while
+    waiting for a DB connection; if the read fails, the existing index is left alone.
+    """
     logger.info("Rebuilding Whoosh search index...")
-    
-    os.makedirs(INDEX_DIR, exist_ok=True)
-    schema = get_schema()
-    
-    if os.path.exists(INDEX_DIR):
-        try:
-            shutil.rmtree(INDEX_DIR)
-            logger.debug("Removed old index directory")
-        except Exception as e:
-            logger.warning("Failed to remove old index directory: %s", e)
-    
-    os.makedirs(INDEX_DIR, exist_ok=True)
-    storage = FileStorage(INDEX_DIR)
-    
-    ix = storage.create_index(schema)
-    writer = ix.writer()
-    
     try:
         with session_scope(engine) as session:
-            memes = session.exec(select(Meme).where(Meme.status != 'removed')).all()
-
-            for meme in memes:
-                writer.add_document(
-                    id=str(meme.id),
-                    filename=meme.filename or '',
-                    description=meme.description or '',
-                    category=meme.category or '',
-                    keywords=meme.keywords or '',
-                    text_in_image=meme.text_in_image or '',
-                    status=meme.status,
-                    processed='true' if meme.status == 'filled' else 'false',
-                )
-            
-            writer.commit()
-            logger.info("Indexed %d memes", len(memes))
+            documents = [_document(m) for m in session.exec(select(Meme).where(Meme.status != 'removed')).all()]
     except Exception as e:
         logger.exception("Failed to rebuild index: %s", e)
-        writer.cancel()
         raise
+
+    with _write_lock:
+        os.makedirs(INDEX_DIR, exist_ok=True)
+        schema = get_schema()
+
+        if os.path.exists(INDEX_DIR):
+            try:
+                shutil.rmtree(INDEX_DIR)
+                logger.debug("Removed old index directory")
+            except Exception as e:
+                logger.warning("Failed to remove old index directory: %s", e)
+
+        os.makedirs(INDEX_DIR, exist_ok=True)
+        ix = FileStorage(INDEX_DIR).create_index(schema)
+        writer = ix.writer()
+        try:
+            for document in documents:
+                writer.add_document(**document)
+            writer.commit()
+            logger.info("Indexed %d memes", len(documents))
+        except Exception as e:
+            logger.exception("Failed to rebuild index: %s", e)
+            writer.cancel()
+            raise
+
+
+def _document(meme: Meme) -> dict:
+    """Plain snapshot of the indexed fields, taken while the (possibly expired) ORM object is still usable."""
+    return dict(
+        id=str(meme.id),
+        filename=meme.filename or '',
+        description=meme.description or '',
+        category=meme.category or '',
+        keywords=meme.keywords or '',
+        text_in_image=meme.text_in_image or '',
+        status=meme.status,
+        processed='true' if meme.status == 'filled' else 'false',
+    )
+
 
 def add_meme_to_index(meme: Meme) -> None:
     """Add or update a meme in the search index."""
-    try:
-        os.makedirs(INDEX_DIR, exist_ok=True)
-        schema = get_schema()
-        storage = FileStorage(INDEX_DIR)
-        
-        try:
-            ix = storage.open_index()
-        except:
-            ix = storage.create_index(schema)
-        
-        writer = ix.writer()
-        writer.delete_by_term('id', str(meme.id))
-        
-        writer.add_document(
-            id=str(meme.id),
-            filename=meme.filename or '',
-            description=meme.description or '',
-            category=meme.category or '',
-            keywords=meme.keywords or '',
-            text_in_image=meme.text_in_image or '',
-            status=meme.status,
-            processed='true' if meme.status == 'filled' else 'false',
-        )
-        
-        writer.commit()
-        logger.debug("Added/updated meme %s in search index", meme.filename)
-    except Exception as e:
-        logger.warning("Failed to add meme to index: %s", e)
+    sync_memes_in_index([meme])
+
 
 def remove_meme_from_index(meme_id: int) -> None:
     """Remove a meme from the search index."""
-    try:
-        storage = FileStorage(INDEX_DIR)
+    _write_index([], [str(meme_id)])
+
+
+def remove_memes_from_index(meme_ids) -> None:
+    """Remove several memes from the search index with a single writer."""
+    _write_index([], [str(i) for i in meme_ids])
+
+
+def sync_meme_in_index(meme: Meme) -> None:
+    """Make the index reflect `meme`: removed memes leave it, every other status is (re)indexed."""
+    sync_memes_in_index([meme])
+
+
+class IndexUpdate(NamedTuple):
+    documents: List[dict]
+    remove_ids: List[str]
+
+
+def sync_memes_in_index(memes) -> None:
+    """Make the index reflect `memes` with a single writer (one commit however many there are)."""
+    apply_index_update(prepare_index_update(memes))
+
+
+def apply_index_update(update: IndexUpdate) -> None:
+    _write_index(update.documents, update.remove_ids)
+
+
+def prepare_index_update(memes) -> IndexUpdate:
+    """Snapshot what the index needs for `memes`, so the caller can do so before its commit (no lazy reloads of
+    expired objects afterwards) and apply it after.
+
+    Removed memes leave the index, every other status is (re)indexed. A meme whose attributes can no longer be
+    read (e.g. deleted by a concurrent request) is skipped; the startup rebuild is the safety net.
+    """
+    documents, gone = [], []
+    for meme in memes:
         try:
-            ix = storage.open_index()
-        except:
-            logger.debug("Search index not found, nothing to remove")
-            return
-        
-        try:
-            writer = ix.writer()
-            writer.delete_by_term('id', str(meme_id))
-            writer.commit()
-            logger.debug("Removed meme %d from search index", meme_id)
+            if meme.status == 'removed':
+                gone.append(str(meme.id))
+            else:
+                documents.append(_document(meme))
         except Exception as e:
-            logger.warning("Failed to remove meme from index: %s", e)
-    except Exception as e:
-        logger.warning("Failed to remove meme from index: %s", e)
+            logger.warning("Skipping a meme in the search index update: %s", e)
+    return IndexUpdate(documents, gone)
+
+
+def _write_index(documents: List[dict], remove_ids: List[str]) -> None:
+    """Apply index changes under the write lock. Never raises: a broken index must not break the operation."""
+    if not documents and not remove_ids:
+        return
+    what = "add meme to" if documents else "remove meme from"
+    with _write_lock:
+        writer = None
+        try:
+            storage = FileStorage(INDEX_DIR)
+            try:
+                ix = storage.open_index()
+            except Exception:
+                if not documents:
+                    logger.debug("Search index not found, nothing to remove")
+                    return
+                os.makedirs(INDEX_DIR, exist_ok=True)
+                ix = storage.create_index(get_schema())
+
+            writer = ix.writer()
+            for meme_id in remove_ids:
+                writer.delete_by_term('id', meme_id)
+            for document in documents:
+                writer.delete_by_term('id', document['id'])
+                writer.add_document(**document)
+            writer.commit()
+            logger.debug("Search index updated: %d added/updated, %d removed", len(documents), len(remove_ids))
+        except Exception as e:
+            logger.warning("Failed to %s index: %s", what, e)
+            if writer is not None:
+                try:
+                    writer.cancel()  # releases Whoosh's on-disk write lock
+                except Exception:
+                    pass
+
 
 def search_memes(query_text: str, limit: int = 50, offset: int = 0) -> List[dict]:
     """
