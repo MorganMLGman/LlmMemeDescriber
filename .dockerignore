@@ -10,7 +10,7 @@ env/
 venv/
 .venv/
 
-# Pipenv and build artifacts
+# Build artifacts
 .pip-wheel-metadata/
 build/
 dist/
@@ -39,10 +39,6 @@ node_modules/
 
 # Ignore local Docker compose override files
 docker-compose.override.yml
-
-# Keep Pipfile and Pipfile.lock so Docker can build from them
-!Pipfile
-!Pipfile.lock
 
 # Buildx cache (local)
 .buildx-cache/

@@ -7,13 +7,13 @@ RUN apt-get update \
        build-essential pkg-config gcc libffi-dev libssl-dev wget xz-utils ca-certificates rustc cargo \
     && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 
-RUN python3 -m pip install --upgrade pip setuptools wheel
+COPY --from=ghcr.io/astral-sh/uv:0.11.21 /uv /usr/local/bin/uv
 
-COPY Pipfile Pipfile.lock /app/
-RUN python3 -m pip install --no-cache-dir pipenv \
-  && cd /app \
-  && PIPENV_VENV_IN_PROJECT=1 pipenv install --deploy --ignore-pipfile \
-  && rm -rf /root/.cache /root/.local /tmp/* /var/tmp/*
+# The venv is copied into the production stage, which has the same base image: link mode copy keeps it
+# self-contained, and uv must use the image's Python rather than download its own.
+ENV UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never UV_NO_CACHE=1
+COPY pyproject.toml uv.lock /app/
+RUN uv sync --locked --no-dev --no-install-project
 
 RUN mkdir -p /data && chmod 755 /data
 

@@ -8,14 +8,14 @@ FastAPI service that pulls meme images/videos from a WebDAV share, describes the
 
 ## Commands
 
-Python 3.14, dependencies via Pipenv (`Pipfile.lock` is authoritative; CI uses `pipenv install --dev --deploy --ignore-pipfile`).
+Python 3.14, dependencies via uv (`pyproject.toml` declares them, `uv.lock` is authoritative; CI and the Dockerfile use `uv sync --locked`, which fails if the lock is stale). Change a dependency with `uv add <pkg>` / `uv remove <pkg>` / `uv lock --upgrade-package <pkg>`.
 
 ```sh
-pipenv install --dev
-pipenv run pytest -q                              # all tests (CI runs exactly this)
-pipenv run pytest tests/test_search.py -q         # one file
-pipenv run pytest tests/test_search.py::test_name # one test
-pipenv run pytest --cov=llm_memedescriber         # coverage (.coveragerc omits tests/)
+uv sync                                          # creates .venv with dev dependencies
+uv run --locked pytest -q                        # all tests, as CI runs them (plain `uv run` silently re-locks)
+uv run pytest tests/test_search.py -q            # one file
+uv run pytest tests/test_search.py::test_name    # one test
+uv run pytest --cov=llm_memedescriber            # coverage (.coveragerc omits tests/)
 python -m llm_memedescriber.cli create-user|list-users|delete-user   # basic-auth user management
 docker build -t llm-meme-describer .
 ```
