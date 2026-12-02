@@ -218,7 +218,7 @@ class App:
     def _process_single_meme(self, meme_id: str) -> Dict[str, Any]:
         """Generate a description for one meme and save it to the DB.
 
-        Returns a dict with 'saved' (plus 'desc' and 'name'), 'rate_limited' or 'failed'.
+        Returns a dict with 'saved' (plus 'desc' and 'name'), 'rate_limited', 'failed' or 'gone' (the meme was deleted meanwhile).
         """
         try:
             desc = self.generate_description(meme_id)
@@ -229,6 +229,8 @@ class App:
             if not desc:
                 return {'failed': True}
 
+            stored = []
+
             def save_to_db():
                 with session_scope(self.engine) as session:
                     m = session.get(Meme, meme_id)
@@ -238,10 +240,14 @@ class App:
                     session.add(m)
                     session.commit()
                     add_meme_to_index(m)
+                    stored.append(meme_id)
 
             if not self._db_operation_with_retry(save_to_db, max_retries=3):
                 logger.error("Failed to save description to DB for %s after retries", meme_id)
                 return {'failed': True}
+            if not stored:
+                logger.info("Meme %s was deleted while it was being described; nothing saved", meme_id)
+                return {'gone': True}
 
             logger.debug("Successfully processed %s", meme_id)
             return {'saved': True, 'desc': desc, 'name': meme_id}
@@ -472,7 +478,7 @@ class App:
                     break
                 if result.get('saved'):
                     saved += 1
-                else:
+                elif not result.get('gone'):
                     failed += 1
         return saved, failed, unsupported, exhausted, rate_limited
 

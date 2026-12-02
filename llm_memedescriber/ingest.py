@@ -158,16 +158,16 @@ def scan_inbox(engine, store: ObjectStore, limit: Optional[int] = None, settle_s
             logger.exception("Could not ingest %s; it stays in the inbox", info.key)
             result.failed += 1
             continue
-        try:
-            store.delete(info.key)
-        except OSError:
-            logger.exception("Ingested %s but could not remove it from the inbox", info.key)
-            result.failed += 1
-            continue
         if outcome.created:
             result.added += 1
         else:
             result.duplicates += 1
+        try:
+            store.delete(info.key)
+        except OSError:
+            # The meme exists, so it is counted above; the leftover is retried (as a duplicate) by the next scan.
+            logger.exception("Ingested %s but could not remove it from the inbox", info.key)
+            result.failed += 1
     return result
 
 

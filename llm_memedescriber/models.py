@@ -39,8 +39,8 @@ class Meme(SQLModel, table=True):
         self.description = desc.get('opis') or self.description
         keywords = desc.get('keywordy')
         if isinstance(keywords, list):
-            self.keywords = ','.join(keywords)
-        elif isinstance(keywords, str):
+            keywords = ','.join(keywords)
+        if isinstance(keywords, str) and keywords:
             self.keywords = keywords
         self.text_in_image = desc.get('tekst') or self.text_in_image
         self.status = 'filled'

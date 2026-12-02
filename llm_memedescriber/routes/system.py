@@ -30,10 +30,10 @@ def trigger_sync(request: Request, user_info: Dict = Depends(require_auth), engi
 
     Returns dict with added, removed, rejected, saved, failed, unfilled, unsupported counts.
     """
-    try:
-        if app_instance is None:
-            raise HTTPException(status_code=503, detail="Application not fully initialized")
+    if app_instance is None:
+        raise HTTPException(status_code=503, detail="Application not fully initialized")
 
+    try:
         # Audit log
         audit(engine, user_info, "MANUAL_SYNC", request=request, details={})
 

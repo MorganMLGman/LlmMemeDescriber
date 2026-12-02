@@ -116,7 +116,7 @@ docker exec -it llm-meme-describer python -m llm_memedescriber.cli delete-user
 - Passwords hashed with Argon2id (256MB memory, 8 threads, 8 iterations)
 - Rate limiting: 3 failed attempts → exponential lockout (30s, 1m, 5m, 15m)
 - Session-based authentication with HTTP-only JWT cookies (set by the login form); deleting or disabling a user ends their session and API tokens
-- API tokens (`Authorization: Bearer ...`), created on the `/tokens` page, work in Basic Auth and OIDC modes (Public mode needs no authentication and has no tokens)
+- API tokens (`Authorization: Bearer ...`), created on the `/tokens` page (managed only from a browser login: an API token cannot create, list or revoke tokens), work in Basic Auth and OIDC modes (Public mode needs no authentication and has no tokens)
 - CSRF protection: state-changing requests that carry a valid login cookie need the `X-CSRF-Token` header (the web UI adds it automatically); API clients that send only a Basic `Authorization` header or a Bearer token, without the cookie, are not affected, nor is the login request itself
 - All traffic over HTTPS only
 

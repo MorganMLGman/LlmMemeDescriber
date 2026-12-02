@@ -12,7 +12,7 @@ from sqlmodel import select
 from ..auth import hash_token
 from ..db_helpers import session_scope
 from ..models import (TokenInfo, TokenResponse, UserToken)
-from .deps import (audit, get_auth_context, get_engine, get_user_from_request, limiter)
+from .deps import (audit, get_auth_context, get_cookie_user, get_engine, limiter)
 from .schemas import TokenGenerateRequest
 
 logger = logging.getLogger(__name__)
@@ -22,8 +22,8 @@ router = APIRouter()
 @router.post("/api/tokens", tags=["auth"], response_model=TokenResponse)
 @limiter.limit("10/hour")
 def generate_api_token(request_body: TokenGenerateRequest, request: Request, engine: Engine = Depends(get_engine)):
-    """Generate a new API token for authenticated user."""
-    user_info = get_user_from_request(request)
+    """Generate a new API token. REQUIRES A BROWSER LOGIN: an API token must not manage tokens."""
+    user_info = get_cookie_user(request)
     
     if not user_info:
         raise HTTPException(status_code=401, detail="Not authenticated")
@@ -80,7 +80,7 @@ def generate_api_token(request_body: TokenGenerateRequest, request: Request, eng
 @router.get("/api/tokens", tags=["auth"], response_model=List[TokenInfo])
 def list_api_tokens(request: Request, engine: Engine = Depends(get_engine)):
     """List all API tokens for authenticated user (both active and revoked)."""
-    user_info = get_user_from_request(request)
+    user_info = get_cookie_user(request)
     
     if not user_info:
         raise HTTPException(status_code=401, detail="Not authenticated")
@@ -119,7 +119,7 @@ def list_api_tokens(request: Request, engine: Engine = Depends(get_engine)):
 @router.post("/api/tokens/{token_id}/revoke", tags=["auth"])
 def revoke_api_token(token_id: int, request: Request, engine: Engine = Depends(get_engine)):
     """Revoke an API token (mark as unusable)."""
-    user_info = get_user_from_request(request)
+    user_info = get_cookie_user(request)
     
     if not user_info:
         raise HTTPException(status_code=401, detail="Not authenticated")
@@ -155,7 +155,7 @@ def revoke_api_token(token_id: int, request: Request, engine: Engine = Depends(g
 @router.delete("/api/tokens/{token_id}", tags=["auth"])
 def delete_api_token(token_id: int, request: Request, engine: Engine = Depends(get_engine)):
     """Permanently delete an API token from database."""
-    user_info = get_user_from_request(request)
+    user_info = get_cookie_user(request)
     
     if not user_info:
         raise HTTPException(status_code=401, detail="Not authenticated")

@@ -1,7 +1,7 @@
 """Request/response models used by the routers."""
 from typing import Annotated, List, Optional
 
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints, model_validator
 
 # The id of a meme: the lowercase hex SHA-256 of its file.
 MemeId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
@@ -45,6 +45,12 @@ class BasicAuthLoginRequest(BaseModel):
 class PairDTO(BaseModel):
     meme_a: MemeId
     meme_b: MemeId
+
+    @model_validator(mode="after")
+    def _two_different_memes(self):
+        if self.meme_a == self.meme_b:
+            raise ValueError("A pair needs two different memes")
+        return self
 
 
 class TokenGenerateRequest(BaseModel):

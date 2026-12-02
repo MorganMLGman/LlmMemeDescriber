@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
+from PIL import UnidentifiedImageError
 from sqlalchemy import desc
 from sqlalchemy.engine import Engine
 from sqlmodel import select
@@ -43,7 +44,7 @@ def _load_meme(engine: Engine, meme_id: str) -> Meme:
 
 
 @router.get("/memes", tags=["memes"])
-def list_memes(limit: int = DEFAULT_LIST_LIMIT, offset: int = DEFAULT_OFFSET, status: Optional[str] = None, sort: str = "-created_at", user_info: Dict = Depends(require_auth), request: Request = None, engine: Engine = Depends(get_engine)):
+def list_memes(limit: int = Query(DEFAULT_LIST_LIMIT, ge=0), offset: int = Query(DEFAULT_OFFSET, ge=0), status: Optional[str] = None, sort: str = "-created_at", user_info: Dict = Depends(require_auth), request: Request = None, engine: Engine = Depends(get_engine)):
     """List memes with optional filtering and sorting. REQUIRES AUTHENTICATION."""
     sort_field = sort[1:] if sort.startswith("-") else sort
     if sort_field not in _ALLOWED_SORT_FIELDS:
@@ -259,6 +260,9 @@ async def preview_meme(meme_id: str, size: int = Query(PREVIEW_SIZE, ge=1, le=10
     except FileNotFoundError:
         logger.warning("The file of meme %s is missing from the store", meme.id)
         raise HTTPException(status_code=404, detail='File not found in storage')
+    except UnidentifiedImageError as exc:  # an OSError subclass, but the object was read fine: the bytes are the problem
+        logger.error("Could not decode %s to make a preview: %s", meme.id, exc)
+        raise HTTPException(status_code=503, detail='Preview generation failed')
     except (StorageError, OSError) as exc:
         logger.error("Storage error making a preview of %s: %s", meme.id, exc)
         raise HTTPException(status_code=503, detail='Storage error')
