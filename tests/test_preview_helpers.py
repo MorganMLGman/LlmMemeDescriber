@@ -33,7 +33,7 @@ def test_generate_preview_from_image_creates_rgb_jpeg_and_caches(tmp_path, caplo
     assert img.mode == 'RGB'
     assert img.format == 'JPEG'
 
-    cache_path = preview_helpers._cache_path('img.png')
+    cache_path = preview_helpers.get_cache_path('img.png')
     assert os.path.exists(cache_path)
 
     # next call should use cache and not call storage again
@@ -113,7 +113,7 @@ def test_async_generate_preview_missing_raises_FileNotFoundError(tmp_path):
 
 def test_cache_with_invalid_contents_returns_cache_and_skips_storage(tmp_path):
     preview_helpers.CACHE_DIR = str(tmp_path / "cache_invalid")
-    cache_path = preview_helpers._cache_path('img.png')
+    cache_path = preview_helpers.get_cache_path('img.png')
     os.makedirs(os.path.dirname(cache_path), exist_ok=True)
     with open(cache_path, 'wb') as f:
         f.write(b'not an image')
@@ -126,7 +126,7 @@ def test_cache_with_invalid_contents_returns_cache_and_skips_storage(tmp_path):
 
 def test_unreadable_cache_falls_back_to_storage(tmp_path, monkeypatch):
     preview_helpers.CACHE_DIR = str(tmp_path / "cache_invalid2")
-    cache_path = preview_helpers._cache_path('img2.png')
+    cache_path = preview_helpers.get_cache_path('img2.png')
     os.makedirs(os.path.dirname(cache_path), exist_ok=True)
     with open(cache_path, 'wb') as f:
         f.write(b'not an image')
@@ -180,7 +180,7 @@ def test_cache_path_md5(tmp_path):
     import hashlib
     name = 'somefile.png'
     expected = hashlib.md5(name.encode()).hexdigest()
-    path = preview_helpers._cache_path(name)
+    path = preview_helpers.get_cache_path(name)
     assert path.endswith(expected + '.jpg')
 
 
@@ -258,7 +258,7 @@ def test_async_generate_preview_video_frame_async_method(tmp_path):
     out = asyncio.run(preview_helpers.async_generate_preview('v.mp4', is_vid=True, storage=storage))
     assert isinstance(out, (bytes, bytearray))
     assert storage.extract_calls == 1
-    cache_path = preview_helpers._cache_path('v.mp4')
+    cache_path = preview_helpers.get_cache_path('v.mp4')
     assert os.path.exists(cache_path)
 
 
@@ -341,7 +341,7 @@ def test_async_cache_write_failure_logged(tmp_path, monkeypatch, caplog):
     preview_helpers.CACHE_DIR = str(tmp_path / "cache_async_write_fail")
     storage = AsyncFakeStorage(content=make_png_bytes(mode='RGB'))
 
-    cache_path = preview_helpers._cache_path('write_fail.png')
+    cache_path = preview_helpers.get_cache_path('write_fail.png')
 
     import builtins as _builtins
     real_open = _builtins.open
@@ -384,7 +384,7 @@ def test_cache_file_contents_matches_output(tmp_path):
     storage = FakeStorage(content=data)
 
     out = preview_helpers.generate_preview('file.png', is_vid=False, storage=storage)
-    cache_path = preview_helpers._cache_path('file.png')
+    cache_path = preview_helpers.get_cache_path('file.png')
     with open(cache_path, 'rb') as f:
         cached = f.read()
 

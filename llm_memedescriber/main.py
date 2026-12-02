@@ -7,35 +7,24 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from google.genai import types
 from sqlmodel import select
-from .db_helpers import session_scope
 
-from .config import parse_interval, load_settings, configure_logging
-from .constants import *
-from .models import Meme, DuplicateGroup as DBDuplicateGroup, MemeDuplicateGroup as DBDupeLink
-from .deduplication import find_duplicate_groups, calculate_phash
-from .storage import WebDavStorage
-from .storage_workers import StorageWorkerPool
-from .storage_helpers import compute_and_persist_phash
-from .preview_helpers import cleanup_orphaned_cache
-from .genai_client import get_client
+from .config import configure_logging, load_settings
+from .constants import BATCH_PROCESS_WORKERS, IMAGE_EXTENSIONS, INITIAL_DB_BACKOFF, MAX_DB_RETRY_ATTEMPTS, TRANSCODE_TIMEOUT, VIDEO_EXTENSIONS, is_supported
 from .db import init_db
+from .db_helpers import session_scope
+from .deduplication import rebuild_duplicate_groups
+from .genai_client import get_client
+from .models import Meme
+from .preview_helpers import cleanup_orphaned_cache
+from .prompt import load_prompt
+from .storage_helpers import compute_and_persist_phash
+from .storage_workers import build_storage
 
 logger = logging.getLogger(__name__)
-
-
-def _load_prompt() -> str:
-    try:
-        with open('/app/PROMPT.txt', 'r', encoding='utf-8') as f:
-            return f.read().strip()
-    except FileNotFoundError:
-        raise FileNotFoundError("PROMPT.txt file not found in /app/ directory")
-
-PROMPT = _load_prompt()
-
 
 def main():
     settings = load_settings()
@@ -45,25 +34,11 @@ def main():
 
     logger.info("Settings loaded")
 
-    base_url = settings.webdav_url.rstrip('/')
-    username = settings.webdav_username.get_secret_value() if settings.webdav_username else None
-    password = settings.webdav_password.get_secret_value() if settings.webdav_password else None
-    base_storage = WebDavStorage(base_url, auth=(username, password))
-    try:
-        storage_workers = int(getattr(settings, 'storage_workers', DEFAULT_STORAGE_WORKERS) or DEFAULT_STORAGE_WORKERS)
-    except Exception:
-        storage_workers = DEFAULT_STORAGE_WORKERS
-    try:
-        storage_concurrency = int(getattr(settings, 'storage_concurrency', DEFAULT_STORAGE_CONCURRENCY) or DEFAULT_STORAGE_CONCURRENCY)
-    except Exception:
-        storage_concurrency = DEFAULT_STORAGE_CONCURRENCY
+    storage = build_storage(settings)
+    if storage is None:
+        raise SystemExit("WEBDAV_URL is not configured")
 
-    storage = StorageWorkerPool(base_storage, max_workers=storage_workers, max_concurrent=storage_concurrency)
-    
-    engine = init_db()
-    
-    app = App(settings, storage, engine=engine)
-    app.run()
+    App(settings, storage, engine=init_db()).run()
 
 
 class App:
@@ -205,7 +180,8 @@ class App:
         self,
         filename: str,
         error: Optional[str] = None,
-        status: Optional[str] = None
+        status: Optional[str] = None,
+        count_attempt: bool = True,
     ) -> None:
         """Update meme record with attempt counter, timestamp, and error info.
         
@@ -213,12 +189,15 @@ class App:
             filename: The meme filename
             error: Error message to set (None to keep existing, empty string to clear)
             status: Optional status to set (e.g., 'unsupported')
+            count_attempt: False for failures that say nothing about the file (rate limiting),
+                so they cannot use up its MAX_GENERATION_ATTEMPTS
         """
         try:
             with session_scope(self.engine) as session:
                 m = session.exec(select(Meme).where(Meme.filename == filename)).first()
                 if m:
-                    m.attempts = (m.attempts or 0) + 1
+                    if count_attempt:
+                        m.attempts = (m.attempts or 0) + 1
                     m.last_attempt_at = datetime.datetime.now(datetime.timezone.utc)
                     if error is not None:
                         m.last_error = error
@@ -240,7 +219,7 @@ class App:
         # Check if file is MKV and needs transcoding
         if name.lower().endswith('.mkv'):
             try:
-                transcode_result = self._transcode_and_replace_mkv(name)
+                transcode_result = self.transcode_and_replace_mkv(name)
                 if not transcode_result['success']:
                     logger.error("Failed to transcode %s: %s", name, transcode_result.get('error'))
                     return {'failed': True}
@@ -265,22 +244,11 @@ class App:
                 
                 def save_to_db():
                     with session_scope(self.engine) as session:
-                        m = session.exec(select(Meme).where(Meme.filename == name)).first()
-                        if not m:
-                            m = Meme(filename=name)
-                        m.category = desc.get('kategoria') or m.category
-                        m.description = desc.get('opis') or m.description
-                        kw = desc.get('keywordy')
-                        if isinstance(kw, list):
-                            m.keywords = ','.join(kw)
-                        elif isinstance(kw, str):
-                            m.keywords = kw
-                        m.text_in_image = desc.get('tekst') or m.text_in_image
-                        m.status = 'filled'
-                        m.updated_at = datetime.datetime.now(datetime.timezone.utc)
+                        m = session.exec(select(Meme).where(Meme.filename == name)).first() or Meme(filename=name)
+                        m.apply_description(desc)
                         session.add(m)
                         session.commit()
-                
+
                 if not self._db_operation_with_retry(save_to_db, max_retries=3):
                     logger.error("Failed to save description to DB for %s after retries", name)
                     return {'failed': True}
@@ -295,7 +263,7 @@ class App:
             logger.exception("Failed to process meme %s: %s", name, exc)
             return {'failed': True}
 
-    def _transcode_and_replace_mkv(self, mkv_filename: str) -> Dict[str, Any]:
+    def transcode_and_replace_mkv(self, mkv_filename: str) -> Dict[str, Any]:
         """Transcode MKV to MP4, upload to WebDAV, delete MKV, update database.
 
         Returns:
@@ -331,6 +299,9 @@ class App:
                         m.filename = new_filename
                         if m.source_url:
                             m.source_url = m.source_url.replace(mkv_filename, new_filename)
+                        if m.status != 'filled':
+                            # The failures (e.g. 'unsupported' video/mkv) belonged to the mkv, not to the new mp4.
+                            m.status, m.attempts, m.last_error = 'pending', 0, None
                         m.updated_at = datetime.datetime.now(datetime.timezone.utc)
                         session.add(m)
 
@@ -357,11 +328,23 @@ class App:
             self._update_meme_attempt(mkv_filename, error=f"Transcode failed: {str(exc)}")
             return {'success': False, 'error': str(exc)}
 
+    def transcode_mkv_exclusively(self, mkv_filename: str) -> Dict[str, Any]:
+        """transcode_and_replace_mkv for callers outside a sync run (the force-description route).
+
+        A running sync may be converting the same file, so this refuses instead of racing it.
+        """
+        if not self._sync_lock.acquire(blocking=False):
+            return {'success': False, 'busy': True, 'error': "A sync is in progress; try again when it has finished"}
+        try:
+            return self.transcode_and_replace_mkv(mkv_filename)
+        finally:
+            self._sync_lock.release()
+
     def generate_description(self, filename: str) -> Dict[str, Any]:
         """Generate a description for `filename` using the instance genai client and webdav client.
-        
-        Returns dict with description if successful, empty dict otherwise.
-        Updates DB with error info and increments attempts counter.
+
+        Returns the description dict, `{'rate_limited': True, ...}` on a 429, or `{}` on any other failure.
+        Records the outcome on the meme; only failures other than rate limiting count as an attempt.
         """
         error_info = ""
         try:
@@ -381,7 +364,7 @@ class App:
             part = types.Part.from_bytes(data=file_bytes, mime_type=mime_type, media_resolution=media_res)
             response = self.genai_client.models.generate_content(
                 model=self.settings.google_genai_model,
-                contents=[part, PROMPT],
+                contents=[part, load_prompt()[0].strip()],
                 config=types.GenerateContentConfig(
                     safety_settings=[
                         types.SafetySetting(
@@ -414,7 +397,7 @@ class App:
             status = 'unsupported' if is_unsupported else None
             if is_unsupported:
                 logger.info("Marked %s as unsupported MIME type; will not retry", filename)
-            self._update_meme_attempt(filename, error=error_info, status=status)
+            self._update_meme_attempt(filename, error=error_info, status=status, count_attempt=not is_rate_limited)
             
             if is_rate_limited:
                 return {'rate_limited': True, 'error': 'Rate limit exceeded'}
@@ -425,9 +408,9 @@ class App:
             if not txt:
                 continue
             parsed = self._extract_json_from_text(txt)
-            if parsed is not None:
+            if parsed:
                 logger.debug("Generated JSON for %s", filename)
-                self._update_meme_attempt(filename, error="")
+                self._update_meme_attempt(filename, error="", count_attempt=False)  # a success is not a failed attempt
                 return parsed
 
         logger.warning("Failed to extract JSON description for %s", filename)
@@ -442,7 +425,7 @@ class App:
             logger.warning("Previous sync job still in progress; skipping this cycle")
             return {
                 'added': 0, 'removed': 0, 'unfilled': 0,
-                'saved': 0, 'failed': 0, 'unsupported': 0
+                'saved': 0, 'failed': 0, 'unsupported': 0, 'exhausted': 0, 'rate_limited': False
             }
 
         try:
@@ -483,8 +466,9 @@ class App:
             # Query database for all MKV files
             def get_mkv_files():
                 with session_scope(self.engine) as session:
-                    # Get all memes and filter for .mkv extension in Python (case-insensitive)
-                    all_memes = session.exec(select(Meme)).all()
+                    # Only described files: undescribed ones are converted by _process_single_meme, which also
+                    # counts the attempt against MAX_GENERATION_ATTEMPTS (doing it here too would count it twice).
+                    all_memes = session.exec(select(Meme).where(Meme.status == 'filled')).all()
                     return [m.filename for m in all_memes if m.filename.lower().endswith('.mkv')]
 
             mkv_files = get_mkv_files() if self._db_operation_with_retry(get_mkv_files) else []
@@ -506,7 +490,7 @@ class App:
             results = []
             completed = 0
             with ThreadPoolExecutor(max_workers=BATCH_PROCESS_WORKERS) as executor:
-                futures = {executor.submit(self._transcode_and_replace_mkv, mkv): mkv
+                futures = {executor.submit(self.transcode_and_replace_mkv, mkv): mkv
                           for mkv in mkv_files}
 
                 for future in as_completed(futures):
@@ -557,260 +541,221 @@ class App:
                 'error': str(exc)
             }
 
-    def _sync_and_process_impl(self) -> Dict[str, int]:
+    def _sync_and_process_impl(self) -> Dict[str, Any]:
         """Implementation of sync and process (called with lock held)."""
-        
-        # Load existing memes from database
-        existing = {}
-        try:
-            with session_scope(self.engine) as session:
-                memes = session.exec(select(Meme).where(Meme.status != 'removed')).all()
-                for meme in memes:
-                    existing[meme.filename] = {}
-        except Exception as e:
-            logger.warning("Failed to load existing memes from database: %s", e)
-
+        known = self._load_known_filenames()
         entries = self.storage.list_files('/', recursive=False)
-        server_names = {e['name'] for e in entries if not e['is_dir'] and is_supported(e['name'])}
-        server_names_to_process = server_names
+        on_server = {e['name'] for e in entries if not e['is_dir'] and is_supported(e['name'])}
 
-        existing_basename_map = {k: str(k).rstrip('/').split('/')[-1] for k in existing.keys()}
-        existing_basenames = set(existing_basename_map.values())
+        to_add = sorted(on_server - {self._basename(k) for k in known})
+        limit = self.settings.sync_max_records
+        if limit:
+            to_add = to_add[:limit]
+        to_remove = [k for k in known if self._basename(k) not in on_server]
+        logger.debug("Sync summary: server_count=%d, listing_count=%d, to_add=%d, to_remove=%d",
+                     len(on_server), len(known), len(to_add), len(to_remove))
 
-        to_add = sorted(list(server_names - existing_basenames))
-        to_remove = [k for k, base in existing_basename_map.items() if base not in server_names]
-
-        changed = False
-        for k in to_remove:
-            existing.pop(k, None)
-            changed = True
-        for name in to_add:
-            existing[name] = {}
-            changed = True
-
-        updated_path = None
-        if changed:
-            updated_path = None
-
-        logger.debug("Sync summary: server_count=%d, listing_count=%d, to_add=%d, to_remove=%d, changed=%s, max_sync_records=%s",
-                     len(server_names), len(existing), len(to_add), len(to_remove), changed, getattr(self.settings, 'sync_max_records', None))
-
-        unfilled = []
-        try:
-            with session_scope(self.engine) as session:
-                filenames_to_check = [k for k, v in existing.items() if not v]
-                if filenames_to_check:
-                    memes = session.exec(select(Meme).where(Meme.filename.in_(filenames_to_check))).all()
-                    meme_map = {m.filename: m for m in memes}
-                    for k in filenames_to_check:
-                        m = meme_map.get(k)
-                        if not m or m.status != 'filled':
-                            unfilled.append(k)
-                else:
-                    unfilled = []
-        except Exception:
-            logger.exception("Failed to check DB status for unfilled detection")
-            unfilled = []
-
+        removed = set(to_remove)
+        unfilled = self._find_unfilled([k for k in known if k not in removed] + to_add)
         with self._needs_description_lock:
             self.needs_description = unfilled
 
-        
-        max_records = getattr(self.settings, 'sync_max_records', DEFAULT_SYNC_MAX_RECORDS)
-        try:
-            if max_records is not None:
-                max_records = int(max_records)
-                if max_records > 0:
-                    if len(unfilled) > max_records:
-                        logger.debug("Limiting unfilled processing from %d to %d due to sync_max_records", len(unfilled), max_records)
-                        unfilled = unfilled[:max_records]
-                    
-                    if len(server_names) > max_records:
-                        server_names_to_process = set(list(server_names)[:max_records])
-                        logger.debug("Limiting server_names processed for additions to %d due to sync_max_records", max_records)
-        except Exception:
-            logger.debug("Invalid sync_max_records setting: %s", max_records)
+        self._persist_listing(entries, to_add, to_remove)
 
-        try:
-            entry_map = {e['name']: e for e in entries if not e.get('is_dir')}
-            newly_added_memes = []  # Track newly added memes for phash calculation
-            
-            with session_scope(self.engine) as session:
-                names_to_check = list(server_names.union(set(to_remove)))
-                existing_map = {}
-                if names_to_check:
-                    existing_mems = session.exec(select(Meme).where(Meme.filename.in_(names_to_check))).all()
-                    existing_map = {m.filename: m for m in existing_mems}
+        saved, failed, unsupported, exhausted, rate_limited = self._generate_descriptions(unfilled, limit)
+        if exhausted:
+            logger.warning("%d file(s) used all %d generation attempts and are skipped; retry them from the UI (force description)",
+                           exhausted, self.settings.max_generation_attempts)
 
-                for name in server_names_to_process:
-                    if name not in existing_map:
-                        source_url = self.settings.webdav_url.rstrip('/') + '/' + self.settings.webdav_path.lstrip('/') + '/' + name
-                        status = 'filled' if existing.get(name) else 'pending'
-                        m = Meme(filename=name, source_url=source_url, status=status)
-                        try:
-                            entry = entry_map.get(name)
-                            if entry:
-                                date_str = entry.get('getlastmodified') or entry.get('modified') or entry.get('creationdate') or entry.get('getcreationdate')
-                                if date_str:
-                                    if isinstance(date_str, datetime.datetime):
-                                        m.created_at = date_str
-                                    else:
-                                        try:
-                                            dt = email.utils.parsedate_to_datetime(date_str)
-                                            m.created_at = dt
-                                        except Exception:
-                                            try:
-                                                m.created_at = datetime.datetime.fromisoformat(date_str)
-                                            except Exception as e:
-                                                logger.debug("Failed to parse date %s: %s", date_str, e)
-                        except Exception as e:
-                            logger.debug("Failed to update meme metadata: %s", e)
-                        session.add(m)
-                        newly_added_memes.append(name)
-                
-                for name in to_remove:
-                    existing_m = existing_map.get(name)
-                    if existing_m:
-                        existing_m.status = 'removed'
-                        session.add(existing_m)
-                session.commit()
-            
-            # Calculate phash for newly added memes
-            if newly_added_memes:
-                logger.info("Calculating phash for %d newly added memes", len(newly_added_memes))
-                for name in newly_added_memes:
-                    try:
-                        try:
-                            loop = asyncio.get_running_loop()
-                            # If there's a running loop, schedule as task (shouldn't happen here but defensive)
-                            logger.debug("Running loop detected, skipping phash calculation for %s", name)
-                        except RuntimeError:
-                            # No running loop, safe to use asyncio.run()
-                            phash_result = asyncio.run(compute_and_persist_phash(name, self.storage, self.engine, timestamp=1.0))
-                            if phash_result:
-                                logger.debug("Calculated phash for %s: %s", name, phash_result)
-                            else:
-                                logger.debug("Failed to calculate phash for %s (likely unsupported format)", name)
-                    except (TimeoutError, ConnectionError) as e:
-                        logger.debug("Storage timeout/connection error calculating phash for %s: %s", name, str(e))
-                    except Exception as e:
-                        logger.debug("Error calculating phash for %s: %s", name, e)
-        except Exception:
-            logger.exception("Failed to persist listing changes to DB")
-
-        saved_count = 0
-        failed_count = 0
-        unsupported_count = 0
-        rate_limited = False
-        processed_descriptions = {}
-
-        batch_size = BATCH_PROCESS_WORKERS
-        with ThreadPoolExecutor(max_workers=batch_size) as executor:
-            futures = {}
-            
-            
-            unsupported_set = set()
-            try:
-                with session_scope(self.engine) as session:
-                    if unfilled:
-                        rows = session.exec(select(Meme).where((Meme.filename.in_(unfilled)) & (Meme.status == 'unsupported'))).all()
-                        unsupported_set = {r.filename for r in rows}
-            except Exception:
-                unsupported_set = set()
-
-            for name in unfilled:
-                if self.stop_event.is_set():
-                    logger.info("Stop requested; aborting generation loop")
-                    break
-                if name in unsupported_set:
-                    logger.debug("Skipping %s: marked as unsupported MIME type", name)
-                    unsupported_count += 1
-                    continue
-                
-                if self.stop_event.is_set():
-                    logger.info("Stop requested before generating %s; skipping", name)
-                    break
-                
-                future = executor.submit(self._process_single_meme, name)
-                futures[future] = name
-            
-            for future in futures:
-                name = futures[future]
-                try:
-                    result = future.result()
-                    if result.get('rate_limited'):
-                        logger.warning("Rate limit exceeded; pausing batch processing. Will retry on next sync cycle.")
-                        rate_limited = True
-                        failed_count += 1
-                        break
-                    elif result.get('saved'):
-                        saved_count += 1
-                        if result.get('desc') and result.get('name'):
-                            processed_descriptions[result['name']] = result['desc']
-                    elif result.get('unsupported'):
-                        unsupported_count += 1
-                    else:
-                        failed_count += 1
-                except Exception as exc:
-                    logger.exception("Exception in batch processing for %s: %s", name, exc)
-                    failed_count += 1
-
-        if to_add:
-            logger.info("Scheduling phash calculation for %d newly added memes", len(to_add))
-
-        try:
-            with session_scope(self.engine) as session:
-                try:
-                    old_links = session.exec(select(DBDupeLink)).all()
-                    for l in old_links:
-                        session.delete(l)
-                    old_groups = session.exec(select(DBDuplicateGroup)).all()
-                    for g in old_groups:
-                        session.delete(g)
-                    session.commit()
-                except Exception:
-                    logger.debug("No previous duplicate groups to clear or failed to clear (during sync)")
-
-                duplicate_groups = find_duplicate_groups(session)
-                for group in duplicate_groups:
-                    if not group:
-                        continue
-                    dg = DBDuplicateGroup()
-                    session.add(dg)
-                    session.commit()
-                    session.refresh(dg)
-                    for meme in group:
-                        link = DBDupeLink(group_id=dg.id, filename=meme.filename)
-                        session.add(link)
-                session.commit()
-            logger.debug("Deduplication analysis completed after sync: %d groups persisted", len(duplicate_groups))
-        except Exception:
-            logger.exception("Failed to run deduplication analysis after sync_and_process")
-
-        try:
-            with session_scope(self.engine) as session:
-                valid_filenames = set(session.exec(select(Meme.filename)).all())
-                removed_count = cleanup_orphaned_cache(valid_filenames)
-                if removed_count > 0:
-                    logger.info("Cleaned up %d orphaned cache files after sync", removed_count)
-        except Exception:
-            logger.exception("Failed to cleanup orphaned cache after sync_and_process")
+        self._refresh_duplicate_groups()
+        self._cleanup_orphaned_previews()
 
         result = {
             'added': len(to_add),
             'removed': len(to_remove),
-            'saved': saved_count,
-            'failed': failed_count,
-            'unsupported': unsupported_count,
+            'saved': saved,
+            'failed': failed,
+            'unsupported': unsupported,
+            'exhausted': exhausted,
             'unfilled': len(unfilled),
-            'updated': bool(updated_path),
             'rate_limited': rate_limited,
         }
-        
         if result['added'] > 0:
             logger.info("Sync job completed: %d memes added", result['added'])
-        
         return result
+
+    @staticmethod
+    def _basename(name: str) -> str:
+        return str(name).rstrip('/').split('/')[-1]
+
+    def _load_known_filenames(self) -> List[str]:
+        """Filenames of all non-removed memes in the DB (empty when the DB cannot be read)."""
+        try:
+            with session_scope(self.engine) as session:
+                return list(session.exec(select(Meme.filename).where(Meme.status != 'removed')).all())
+        except Exception as e:
+            logger.warning("Failed to load existing memes from database: %s", e)
+            return []
+
+    def _find_unfilled(self, filenames: List[str]) -> List[str]:
+        """Subset of `filenames` that has no DB row yet or is not 'filled'."""
+        if not filenames:
+            return []
+        try:
+            with session_scope(self.engine) as session:
+                rows = session.exec(select(Meme).where(Meme.filename.in_(filenames))).all()
+                status_by_name = {m.filename: m.status for m in rows}
+            return [k for k in filenames if status_by_name.get(k) != 'filled']
+        except Exception:
+            logger.exception("Failed to check DB status for unfilled detection")
+            return []
+
+    @staticmethod
+    def _parse_entry_date(entry: Dict[str, Any]) -> Optional[datetime.datetime]:
+        """Best-effort modification time of a WebDAV listing entry."""
+        date = entry.get('getlastmodified') or entry.get('modified') or entry.get('creationdate') or entry.get('getcreationdate')
+        if not date:
+            return None
+        if isinstance(date, datetime.datetime):
+            return date
+        for parse in (email.utils.parsedate_to_datetime, datetime.datetime.fromisoformat):
+            try:
+                return parse(date)
+            except Exception:
+                continue
+        logger.debug("Failed to parse date %s", date)
+        return None
+
+    def _persist_listing(self, entries: List[Dict[str, Any]], to_add: List[str], to_remove: List[str]) -> None:
+        """Insert rows for `to_add`, mark `to_remove` as 'removed', then hash the new ones."""
+        try:
+            entry_by_name = {e['name']: e for e in entries if not e.get('is_dir')}
+            added: List[str] = []
+            with session_scope(self.engine) as session:
+                rows = session.exec(select(Meme).where(Meme.filename.in_(to_add + to_remove))).all() if (to_add or to_remove) else []
+                row_by_name = {m.filename: m for m in rows}
+
+                for name in to_add:
+                    existing = row_by_name.get(name)
+                    if existing is not None:
+                        if existing.status == 'removed':
+                            # Re-uploaded after being marked 'removed': bring it back right away.
+                            existing.status, existing.attempts, existing.last_error = 'pending', 0, None
+                            session.add(existing)
+                            added.append(name)
+                        continue
+                    meme = Meme(filename=name, status='pending',
+                                source_url=f"{self.settings.webdav_url.rstrip('/')}/{self.settings.webdav_path.lstrip('/')}/{name}")
+                    created = self._parse_entry_date(entry_by_name.get(name) or {})
+                    if created:
+                        meme.created_at = created
+                    session.add(meme)
+                    added.append(name)
+
+                for name in to_remove:
+                    if name in row_by_name:
+                        row_by_name[name].status = 'removed'
+                        session.add(row_by_name[name])
+                session.commit()
+
+            self._compute_phashes(added)
+        except Exception:
+            logger.exception("Failed to persist listing changes to DB")
+
+    def _compute_phashes(self, names: List[str]) -> None:
+        if not names:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            # Called from inside the app's event loop (startup): asyncio.run() is not possible here,
+            # the startup sequence backfills missing hashes afterwards.
+            logger.debug("Running loop detected, skipping phash calculation for %d memes", len(names))
+            return
+        logger.info("Calculating phash for %d newly added memes", len(names))
+        for name in names:
+            try:
+                phash = asyncio.run(compute_and_persist_phash(name, self.storage, self.engine, timestamp=1.0))
+                logger.debug("Calculated phash for %s: %s", name, phash or "failed (likely unsupported format)")
+            except Exception as e:
+                logger.debug("Error calculating phash for %s: %s", name, e)
+
+    def _generate_descriptions(self, unfilled: List[str], limit: Optional[int] = None) -> Tuple[int, int, int, int, bool]:
+        """Describe `unfilled` files in parallel; returns (saved, failed, unsupported, exhausted, rate_limited).
+
+        Files that already used MAX_GENERATION_ATTEMPTS are left alone (`exhausted`) until someone forces a
+        retry. With a `limit`, at most that many files are attempted, least-tried first, so files that keep
+        failing cannot starve the rest.
+        """
+        saved = failed = 0
+        rate_limited = False
+
+        attempts: Dict[str, int] = {}
+        marked_unsupported = set()
+        if unfilled:
+            try:
+                with session_scope(self.engine) as session:
+                    for name, status, tries in session.exec(
+                            select(Meme.filename, Meme.status, Meme.attempts).where(Meme.filename.in_(unfilled))).all():
+                        attempts[name] = tries or 0
+                        if status == 'unsupported':
+                            marked_unsupported.add(name)
+            except Exception:
+                logger.exception("Failed to load unsupported memes")
+
+        unsupported = sum(1 for name in unfilled if name in marked_unsupported)
+        queue = [name for name in unfilled if name not in marked_unsupported
+                 and attempts.get(name, 0) < self.settings.max_generation_attempts]
+        exhausted = len(unfilled) - unsupported - len(queue)
+        if limit:
+            queue = sorted(queue, key=lambda name: attempts.get(name, 0))[:limit]  # stable: ties keep listing order
+
+        with ThreadPoolExecutor(max_workers=BATCH_PROCESS_WORKERS) as executor:
+            futures = {}
+            for name in queue:
+                if self.stop_event.is_set():
+                    logger.info("Stop requested; aborting generation loop")
+                    break
+                futures[executor.submit(self._process_single_meme, name)] = name
+
+            for future, name in futures.items():
+                try:
+                    result = future.result()
+                except Exception as exc:
+                    logger.exception("Exception in batch processing for %s: %s", name, exc)
+                    failed += 1
+                    continue
+                if result.get('rate_limited'):
+                    logger.warning("Rate limit exceeded; pausing batch processing. Will retry on next sync cycle.")
+                    rate_limited = True
+                    failed += 1
+                    break
+                if result.get('saved'):
+                    saved += 1
+                elif result.get('unsupported'):
+                    unsupported += 1
+                else:
+                    failed += 1
+        return saved, failed, unsupported, exhausted, rate_limited
+
+    def _refresh_duplicate_groups(self) -> None:
+        try:
+            with session_scope(self.engine) as session:
+                groups = rebuild_duplicate_groups(session)
+            logger.debug("Deduplication analysis completed after sync: %d groups persisted", len(groups))
+        except Exception:
+            logger.exception("Failed to run deduplication analysis after sync_and_process")
+
+    def _cleanup_orphaned_previews(self) -> None:
+        try:
+            with session_scope(self.engine) as session:
+                removed = cleanup_orphaned_cache(set(session.exec(select(Meme.filename)).all()))
+            if removed > 0:
+                logger.info("Cleaned up %d orphaned cache files after sync", removed)
+        except Exception:
+            logger.exception("Failed to cleanup orphaned cache after sync_and_process")
 
     @staticmethod
     def _detect_media(filename: str) -> Tuple[str, types.MediaResolution]:

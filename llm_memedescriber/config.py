@@ -2,11 +2,14 @@ import datetime
 import sys
 import logging
 import os
+import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Optional
 
 from pydantic_settings import BaseSettings
 from pydantic import field_validator, model_validator, ValidationError, ConfigDict, SecretStr
+
+from .constants import DEFAULT_PREVIEW_WORKERS, DEFAULT_STORAGE_CONCURRENCY, DEFAULT_STORAGE_WORKERS
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +30,12 @@ class Settings(BaseSettings):
     timezone: str = "UTC"
     max_generation_attempts: int = 3
     auto_start_worker: bool = True
+
+    # Throughput knobs (see docker-compose.example.yml)
+    storage_workers: int = DEFAULT_STORAGE_WORKERS  # threads in the WebDAV worker pool
+    storage_concurrency: int = DEFAULT_STORAGE_CONCURRENCY  # storage/ffmpeg calls allowed at once
+    preview_workers: int = DEFAULT_PREVIEW_WORKERS  # parallel thumbnails during startup pre-generation
+    sync_max_records: int | None = None  # per sync cycle: max new files added and max descriptions generated; unset or 0 = no limit
     
     ssl_cert_file: str | None = None
     ssl_key_file: str | None = None
@@ -78,6 +87,23 @@ class Settings(BaseSettings):
         if int(v) > 10:
             raise ValueError("max_generation_attempts must be <= 10")
         return int(v)
+
+    @field_validator("storage_workers", "storage_concurrency", "preview_workers", "sync_max_records", mode="before")
+    @classmethod
+    def parse_throughput_knob(cls, v, info):
+        """Empty = default; whole numbers only. sync_max_records: 0 means no limit, the others need >= 1."""
+        name = info.field_name
+        default = cls.model_fields[name].default
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return default
+        if isinstance(v, bool) or (isinstance(v, float) and not v.is_integer()):
+            raise ValueError(f"{name} must be a whole number")
+        number = int(v)
+        if name == "sync_max_records" and number == 0:
+            return None
+        if number < 1:
+            raise ValueError(f"{name} must be >= 1" + (" (0 or unset = no limit)" if name == "sync_max_records" else ""))
+        return number
 
     @field_validator("jwt_expiry_days")
     @classmethod
@@ -295,7 +321,7 @@ def parse_interval(interval: str) -> int:
         raise ValueError("Empty interval")
     s = str(interval).strip().lower()
 
-    m = __import__('re').fullmatch(r"([+-]?\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)?", s)
+    m = re.fullmatch(r"([+-]?\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)?", s)
     if not m:
         raise ValueError(f"Invalid interval '{interval}'")
     raw_num = m.group(1)

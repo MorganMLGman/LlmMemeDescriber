@@ -1,194 +1,82 @@
 import io
-import json
 import logging
 import os
 import subprocess
 import tempfile
-import time
 from typing import Any, Dict, List, Optional
 
 from webdav4.client import Client
-from .constants import *
+from .constants import (PREVIEW_JPEG_QUALITY_VIDEO, TRANSCODE_AUDIO_CODEC, TRANSCODE_CRF, TRANSCODE_PRESET,
+                        TRANSCODE_TIMEOUT, TRANSCODE_VIDEO_CODEC, VIDEO_EXTRACTION_TIMEOUT, VIDEO_FRAME_TIMESTAMP)
 
 logger = logging.getLogger(__name__)
 
-_cached_hw_encoder: Optional[str] = None
-_cached_hw_decoder: Optional[str] = None
-_encoder_detection_done: bool = False
-_decoder_detection_done: bool = False
+VAAPI_DEVICE = '/dev/dri/renderD128'
+_TEST_SOURCE = ['-f', 'lavfi', '-i', 'testsrc=duration=0.1:size=320x240:rate=1']
+_hw_cache: Dict[str, Optional[str]] = {}
+
+
+def _encoder_test_cmd(encoder: str) -> List[str]:
+    cmd = ['ffmpeg']
+    if encoder == 'h264_vaapi':
+        cmd += ['-vaapi_device', VAAPI_DEVICE]
+    cmd += _TEST_SOURCE
+    if encoder == 'h264_vaapi':
+        cmd += ['-vf', 'format=nv12,hwupload']
+    return cmd + ['-c:v', encoder, '-frames:v', '1', '-f', 'null', '-']
+
+
+def _decoder_test_cmd(decoder: str) -> List[str]:
+    cmd = ['ffmpeg', '-hide_banner']
+    if decoder == 'vaapi':
+        cmd += ['-vaapi_device', VAAPI_DEVICE]
+    return cmd + ['-hwaccel', decoder, '-hwaccel_output_format', decoder, *_TEST_SOURCE, '-frames:v', '1', '-f', 'null', '-']
+
+
+def _probe_hw(kind: str, list_cmd: List[str], candidates: Dict[str, str], test_cmd, lowercase: bool) -> Optional[str]:
+    """First candidate that ffmpeg lists and that survives a real test run; result is cached per `kind`."""
+    if kind in _hw_cache:
+        return _hw_cache[kind]
+
+    found = None
+    try:
+        listing = subprocess.run(list_cmd, capture_output=True, timeout=5, text=True, check=False)
+        output = listing.stdout + listing.stderr
+        if lowercase:
+            output = output.lower()
+
+        for name, label in candidates.items():
+            if name not in output or (name.endswith('vaapi') and not os.path.exists(VAAPI_DEVICE)):
+                continue
+            try:
+                test = subprocess.run(test_cmd(name), capture_output=True, timeout=5, check=False)
+                if test.returncode == 0:
+                    logger.info(f"GPU {kind} detected and verified: {name} ({label})")
+                    found = name
+                    break
+                first_line = test.stderr.decode('utf-8', errors='ignore').split('\n')[0] or 'Unknown error'
+                logger.debug(f"{kind.capitalize()} {name} not available: {first_line}")
+            except Exception as e:
+                logger.debug(f"Failed to test {name}: {e}")
+    except Exception as e:
+        logger.debug(f"GPU {kind} detection failed: {e}")
+
+    _hw_cache[kind] = found
+    return found
 
 
 def _detect_hw_encoder() -> Optional[str]:
-    """Detect available hardware video encoder by actually testing it.
-
-    Returns:
-        - 'h264_nvenc' for NVIDIA GPUs
-        - 'h264_qsv' for Intel Quick Sync
-        - 'h264_vaapi' for generic DRM/VAAPI (AMD, Intel integrated)
-        - None if no hardware encoder available
-    """
-    global _cached_hw_encoder, _encoder_detection_done
-    
-    if _encoder_detection_done:
-        return _cached_hw_encoder
-    
-    try:
-        result = subprocess.run(
-            ['ffmpeg', '-codecs'],
-            capture_output=True,
-            timeout=5,
-            text=True,
-            check=False
-        )
-        output = result.stdout + result.stderr
-
-        encoders_to_test = []
-        
-        if 'h264_nvenc' in output:
-            encoders_to_test.append('h264_nvenc')
-        if 'h264_qsv' in output:
-            encoders_to_test.append('h264_qsv')
-        if 'h264_vaapi' in output and os.path.exists('/dev/dri/renderD128'):
-            encoders_to_test.append('h264_vaapi')
-        
-        for encoder in encoders_to_test:
-            try:
-                if encoder == 'h264_vaapi':
-                    test_cmd = [
-                        'ffmpeg',
-                        '-vaapi_device', '/dev/dri/renderD128',
-                        '-f', 'lavfi', '-i', 'testsrc=duration=0.1:size=320x240:rate=1',
-                        '-vf', 'format=nv12,hwupload',
-                    ]
-                else:
-                    test_cmd = [
-                        'ffmpeg',
-                        '-f', 'lavfi', '-i', 'testsrc=duration=0.1:size=320x240:rate=1'
-                    ]
-                
-                test_cmd.extend([
-                    '-c:v', encoder, '-frames:v', '1', '-f', 'null', '-'
-                ])
-                
-                test_result = subprocess.run(
-                    test_cmd,
-                    capture_output=True,
-                    timeout=5,
-                    check=False
-                )
-                
-                if test_result.returncode == 0:
-                    encoder_name = {
-                        'h264_nvenc': 'NVIDIA',
-                        'h264_qsv': 'Intel Quick Sync',
-                        'h264_vaapi': 'DRM/VAAPI'
-                    }.get(encoder, encoder)
-                    logger.info(f"GPU encoder detected and verified: {encoder} ({encoder_name})")
-                    _cached_hw_encoder = encoder
-                    _encoder_detection_done = True
-                    return encoder
-                else:
-                    error_msg = test_result.stderr.decode('utf-8', errors='ignore')
-                    first_line = error_msg.split('\n')[0] if error_msg else 'Unknown error'
-                    logger.debug(f"Encoder {encoder} not available: {first_line}")
-            except Exception as e:
-                logger.debug(f"Failed to test {encoder}: {e}")
-                
-    except Exception as e:
-        logger.debug(f"GPU detection failed: {e}")
-
-    _encoder_detection_done = True
-    _cached_hw_encoder = None
-    return None
+    """Hardware H.264 encoder: 'h264_nvenc' (NVIDIA), 'h264_qsv' (Intel), 'h264_vaapi' (AMD/Intel iGPU) or None."""
+    return _probe_hw('encoder', ['ffmpeg', '-codecs'],
+                     {'h264_nvenc': 'NVIDIA', 'h264_qsv': 'Intel Quick Sync', 'h264_vaapi': 'DRM/VAAPI'},
+                     _encoder_test_cmd, lowercase=False)
 
 
 def _detect_hw_decoder() -> Optional[str]:
-    """Detect available hardware video decoder for frame extraction.
-    
-    Tests each decoder with actual decode operation to verify hardware availability.
-
-    Returns:
-        - 'cuda' for NVIDIA GPUs (nvdec)
-        - 'qsv' for Intel Quick Sync
-        - 'vaapi' for generic DRM/VAAPI (AMD, Intel integrated)
-        - None if no hardware decoder available
-    """
-    global _cached_hw_decoder, _decoder_detection_done
-    
-    if _decoder_detection_done:
-        return _cached_hw_decoder
-    
-    try:
-        decoders_to_test = []
-        
-        result = subprocess.run(
-            ['ffmpeg', '-hwaccels'],
-            capture_output=True,
-            timeout=5,
-            text=True,
-            check=False
-        )
-        hwaccels = (result.stdout + result.stderr).lower()
-        
-        if 'cuda' in hwaccels:
-            decoders_to_test.append('cuda')
-        if 'qsv' in hwaccels:
-            decoders_to_test.append('qsv')
-        if 'vaapi' in hwaccels and os.path.exists('/dev/dri/renderD128'):
-            decoders_to_test.append('vaapi')
-        
-        for decoder in decoders_to_test:
-            try:
-                if decoder == 'vaapi':
-                    test_cmd = [
-                        'ffmpeg', '-hide_banner',
-                        '-vaapi_device', '/dev/dri/renderD128',
-                        '-hwaccel', 'vaapi',
-                        '-hwaccel_output_format', 'vaapi',
-                        '-f', 'lavfi', '-i', 'testsrc=duration=0.1:size=320x240:rate=1',
-                        '-frames:v', '1',
-                        '-f', 'null', '-'
-                    ]
-                else:
-                    test_cmd = [
-                        'ffmpeg', '-hide_banner',
-                        '-hwaccel', decoder,
-                        '-hwaccel_output_format', decoder,
-                        '-f', 'lavfi', '-i', 'testsrc=duration=0.1:size=320x240:rate=1',
-                        '-frames:v', '1',
-                        '-f', 'null', '-'
-                    ]
-                
-                test_result = subprocess.run(
-                    test_cmd,
-                    capture_output=True,
-                    timeout=5,
-                    check=False
-                )
-                
-                if test_result.returncode == 0:
-                    decoder_name = {
-                        'cuda': 'NVIDIA NVDEC',
-                        'qsv': 'Intel Quick Sync',
-                        'vaapi': 'Intel/AMD VAAPI'
-                    }.get(decoder, decoder)
-                    logger.info(f"GPU decoder detected and verified: {decoder} ({decoder_name})")
-                    _cached_hw_decoder = decoder
-                    _decoder_detection_done = True
-                    return decoder
-                else:
-                    error_msg = test_result.stderr.decode('utf-8', errors='ignore')
-                    first_line = error_msg.split('\n')[0] if error_msg else 'Unknown error'
-                    logger.debug(f"Decoder {decoder} not available: {first_line}")
-            except Exception as e:
-                logger.debug(f"Failed to test {decoder}: {e}")
-                
-    except Exception as e:
-        logger.debug(f"GPU decoder detection failed: {e}")
-
-    _cached_hw_decoder = None
-    _decoder_detection_done = True
-    return None
+    """Hardware decoder for frame extraction: 'cuda' (NVIDIA), 'qsv' (Intel), 'vaapi' (AMD/Intel iGPU) or None."""
+    return _probe_hw('decoder', ['ffmpeg', '-hwaccels'],
+                     {'cuda': 'NVIDIA NVDEC', 'qsv': 'Intel Quick Sync', 'vaapi': 'Intel/AMD VAAPI'},
+                     _decoder_test_cmd, lowercase=True)
 
 
 def initialize_gpu_detection():
@@ -222,6 +110,20 @@ def initialize_gpu_detection():
         logger.info("✗ No hardware decoder available, will use CPU decoding")
     
     logger.info("GPU hardware detection complete")
+
+
+def _remote(path: str) -> str:
+    """Absolute WebDAV path for `path`."""
+    return path if str(path).startswith('/') else '/' + str(path).lstrip('/')
+
+
+def _raise_storage_error(exc: Exception, remote: str, verb: str) -> None:
+    """Translate a webdav4/httpx failure: "not found" becomes FileNotFoundError, anything else IOError."""
+    message = str(exc).lower()
+    if any(x in message for x in ('404', 'not found', 'does not exist', 'resource not found')) \
+            or 'notfound' in exc.__class__.__name__.lower():
+        raise FileNotFoundError(f"File not found: {remote}") from exc
+    raise IOError(f"Failed to {verb} {remote}: {exc}") from exc
 
 
 class WebDavStorage:
@@ -284,27 +186,21 @@ class WebDavStorage:
         return results
 
     def download_file(self, path: str) -> bytes:
-        remote = path if str(path).startswith('/') else '/' + str(path).lstrip('/')
+        remote = _remote(path)
         try:
             with self.client.open(remote, mode='rb') as f:
                 data = f.read()
         except FileNotFoundError:
             raise
         except Exception as exc:
-            error_str = str(exc).lower()
-            if any(x in error_str for x in ['404', 'not found', 'does not exist', 'resource not found']):
-                raise FileNotFoundError(f"File not found: {remote}") from exc
-            
-            if 'notfound' in exc.__class__.__name__.lower():
-                raise FileNotFoundError(f"File not found: {remote}") from exc
-            raise IOError(f"Failed to download {remote}: {exc}") from exc
+            _raise_storage_error(exc, remote, "download")
         if isinstance(data, str):
             return data.encode('utf-8')
         return data
 
     def stream_file(self, path: str, chunk_size: int = 2**22):
         """Stream file from WebDAV in chunks. Yields file_size first, then bytes chunks."""
-        remote = path if str(path).startswith('/') else '/' + str(path).lstrip('/')
+        remote = _remote(path)
         from webdav4.stream import IterStream
         iter_stream = IterStream(self.client, self.client.join_url(remote), chunk_size=chunk_size)
         try:
@@ -318,12 +214,7 @@ class WebDavStorage:
         except FileNotFoundError:
             raise
         except Exception as exc:
-            error_str = str(exc).lower()
-            if any(x in error_str for x in ['404', 'not found', 'does not exist', 'resource not found']):
-                raise FileNotFoundError(f"File not found: {remote}") from exc
-            if 'notfound' in exc.__class__.__name__.lower():
-                raise FileNotFoundError(f"File not found: {remote}") from exc
-            raise IOError(f"Failed to stream {remote}: {exc}") from exc
+            _raise_storage_error(exc, remote, "stream")
         finally:
             try:
                 iter_stream.close()
@@ -332,32 +223,26 @@ class WebDavStorage:
 
     def upload_fileobj(self, path: str, data: bytes, overwrite: bool = True) -> None:
         try:
-            self.client.upload_fileobj(io.BytesIO(data), path if str(path).startswith('/') else '/' + str(path).lstrip('/'), overwrite=overwrite)
+            self.client.upload_fileobj(io.BytesIO(data), _remote(path), overwrite=overwrite)
         except FileNotFoundError:
             raise
         except Exception as exc:
             raise IOError(f"Failed to upload {path}: {exc}") from exc
 
     def open(self, path: str, mode: str = 'rb'):
-        remote = path if str(path).startswith('/') else '/' + str(path).lstrip('/')
+        remote = _remote(path)
         return self.client.open(remote, mode=mode)
 
     def delete_file(self, path: str) -> None:
         """Delete a file from WebDAV storage."""
-        remote = path if str(path).startswith('/') else '/' + str(path).lstrip('/')
+        remote = _remote(path)
         try:
             self.client.remove(remote)
         except FileNotFoundError:
             raise
         except Exception as exc:
-            error_str = str(exc).lower()
-            
-            if any(x in error_str for x in ['404', 'not found', 'does not exist', 'resource not found']):
-                raise FileNotFoundError(f"File not found: {remote}") from exc
-            
-            if 'notfound' in exc.__class__.__name__.lower():
-                raise FileNotFoundError(f"File not found: {remote}") from exc
-            raise IOError(f"Failed to delete {remote}: {exc}") from exc
+            _raise_storage_error(exc, remote, "delete")
+
     def extract_video_frame(self, video_path: str, timestamp: float = VIDEO_FRAME_TIMESTAMP) -> bytes:
         """Extract frame from video file and return as JPEG bytes with GPU acceleration if available.
 
@@ -408,67 +293,29 @@ class WebDavStorage:
                     ])
                     return cmd
 
-                result = None
-                if hw_decoder:
-                    logger.info(f"Extracting frame with GPU acceleration ({hw_decoder}) for {video_path}")
-                    cmd = build_cmd(use_gpu=True, ts=timestamp)
-                    result = subprocess.run(
-                        cmd,
-                        capture_output=True,
-                        timeout=VIDEO_EXTRACTION_TIMEOUT,
-                        check=False
-                    )
-
-                    if result.returncode != 0:
-                        error_msg = result.stderr.decode('utf-8', errors='ignore')
-                        if 'hwaccel' in error_msg.lower():
-                            logger.warning(f"GPU decoding failed for {video_path}, falling back to CPU")
-                            result = None  # Reset to try CPU
-
-                if result is None:
+                def run_ffmpeg(ts: float):
+                    """GPU first when available; CPU when the GPU path fails on hwaccel."""
+                    if hw_decoder:
+                        logger.info(f"Extracting frame with GPU acceleration ({hw_decoder}) for {video_path}")
+                        result = subprocess.run(build_cmd(use_gpu=True, ts=ts), capture_output=True,
+                                                timeout=VIDEO_EXTRACTION_TIMEOUT, check=False)
+                        if result.returncode == 0 or 'hwaccel' not in result.stderr.decode('utf-8', errors='ignore').lower():
+                            return result
+                        logger.warning(f"GPU decoding failed for {video_path}, falling back to CPU")
                     logger.info(f"Extracting frame with CPU for {video_path}")
-                    cmd = build_cmd(use_gpu=False, ts=timestamp)
-                    result = subprocess.run(
-                        cmd,
-                        capture_output=True,
-                        timeout=VIDEO_EXTRACTION_TIMEOUT,
-                        check=False
-                    )
+                    return subprocess.run(build_cmd(use_gpu=False, ts=ts), capture_output=True,
+                                          timeout=VIDEO_EXTRACTION_TIMEOUT, check=False)
 
+                result = run_ffmpeg(timestamp)
                 if result.returncode != 0:
                     error_msg = result.stderr.decode('utf-8', errors='ignore')
-                    if 'Immediate exit requested' in error_msg or 'Invalid' in error_msg:
-                        logger.info(f"Could not extract frame at {timestamp}s (video too short?), extracting first frame instead for {video_path}")
-
-                        result = None
-                        if hw_decoder:
-                            cmd = build_cmd(use_gpu=True, ts=0.0)
-                            result = subprocess.run(
-                                cmd,
-                                capture_output=True,
-                                timeout=VIDEO_EXTRACTION_TIMEOUT,
-                                check=False
-                            )
-                            if result.returncode != 0:
-                                error_msg = result.stderr.decode('utf-8', errors='ignore')
-                                if 'hwaccel' in error_msg.lower():
-                                    logger.warning(f"GPU decoding failed for first frame, falling back to CPU")
-                                    result = None
-
-                        if result is None:
-                            cmd = build_cmd(use_gpu=False, ts=0.0)
-                            result = subprocess.run(
-                                cmd,
-                                capture_output=True,
-                                timeout=VIDEO_EXTRACTION_TIMEOUT,
-                                check=False
-                            )
-
-                        if result.returncode != 0:
-                            error_msg = result.stderr.decode('utf-8', errors='ignore')
-                            raise IOError(f"FFmpeg failed to extract even first frame: {error_msg}")
-                    else:
+                    if 'Immediate exit requested' not in error_msg and 'Invalid' not in error_msg:
                         raise IOError(f"FFmpeg failed to extract frame: {error_msg}")
+                    logger.info(f"Could not extract frame at {timestamp}s (video too short?), extracting first frame instead for {video_path}")
+                    result = run_ffmpeg(0.0)
+                    if result.returncode != 0:
+                        error_msg = result.stderr.decode('utf-8', errors='ignore')
+                        raise IOError(f"FFmpeg failed to extract even first frame: {error_msg}")
 
                 with open(tmp_frame_path, 'rb') as f:
                     frame_data = f.read()

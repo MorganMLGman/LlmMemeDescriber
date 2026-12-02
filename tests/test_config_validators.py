@@ -140,3 +140,48 @@ def test_local_iso_formatter_uses_timezone():
     s = fmt.formatTime(record)
     assert s.startswith('1970-01-01T00:00:00.')
     assert s.endswith('+00:00')
+
+
+def test_throughput_knobs_have_defaults():
+    s = Settings(public_mode=True)
+    assert (s.storage_workers, s.storage_concurrency, s.preview_workers, s.sync_max_records) == (6, 2, 8, None)
+
+
+def test_throughput_knobs_are_read_from_the_environment(monkeypatch):
+    monkeypatch.setenv("PUBLIC_MODE", "true")
+    for key, value in {"STORAGE_WORKERS": "3", "STORAGE_CONCURRENCY": "1", "PREVIEW_WORKERS": "2", "SYNC_MAX_RECORDS": "500"}.items():
+        monkeypatch.setenv(key, value)
+
+    s = Settings()
+
+    assert (s.storage_workers, s.storage_concurrency, s.preview_workers, s.sync_max_records) == (3, 1, 2, 500)
+
+
+@pytest.mark.parametrize("field", ["storage_workers", "storage_concurrency", "preview_workers"])
+@pytest.mark.parametrize("value", [0, -1, True, 2.5, "abc"])
+def test_worker_knobs_reject_invalid_values(field, value):
+    with pytest.raises(ValidationError):
+        Settings(public_mode=True, **{field: value})
+
+
+@pytest.mark.parametrize("value", [-1, True, 2.5, "abc"])
+def test_sync_max_records_rejects_invalid_values(value):
+    with pytest.raises(ValidationError):
+        Settings(public_mode=True, sync_max_records=value)
+
+
+def test_sync_max_records_zero_means_no_limit():
+    assert Settings(public_mode=True, sync_max_records=0).sync_max_records is None
+
+
+@pytest.mark.parametrize("field,default", [("STORAGE_WORKERS", 6), ("STORAGE_CONCURRENCY", 2), ("PREVIEW_WORKERS", 8)])
+def test_empty_worker_env_var_falls_back_to_default(monkeypatch, field, default):
+    monkeypatch.setenv("PUBLIC_MODE", "true")
+    monkeypatch.setenv(field, "")
+    assert getattr(Settings(), field.lower()) == default
+
+
+def test_empty_sync_max_records_means_no_limit(monkeypatch):
+    monkeypatch.setenv("PUBLIC_MODE", "true")
+    monkeypatch.setenv("SYNC_MAX_RECORDS", "")
+    assert Settings().sync_max_records is None

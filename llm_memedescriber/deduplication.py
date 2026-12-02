@@ -143,6 +143,31 @@ def find_duplicate_groups(session: Session) -> List[List[Meme]]:
     return list(groups.values())
 
 
+
+def rebuild_duplicate_groups(session: Session) -> List[List[Meme]]:
+    """Replace the persisted duplicate groups with a fresh analysis; returns the groups (primary first)."""
+    try:
+        for link in session.exec(select(MemeDuplicateGroup)).all():
+            session.delete(link)
+        for group in session.exec(select(DuplicateGroup)).all():
+            session.delete(group)
+        session.commit()
+    except Exception:
+        session.rollback()
+        logger.debug("No previous duplicate groups to clear or failed to clear")
+
+    groups = [g for g in find_duplicate_groups(session) if g]
+    for group in groups:
+        db_group = DuplicateGroup()
+        session.add(db_group)
+        session.commit()
+        session.refresh(db_group)
+        for meme in group:
+            session.add(MemeDuplicateGroup(group_id=db_group.id, filename=meme.filename))
+    session.commit()
+    return groups
+
+
 def mark_false_positive(session: Session, filename: str) -> bool:
     """Mark a meme as false positive (not a duplicate despite similar hash)."""
     meme = session.exec(select(Meme).where(Meme.filename == filename)).first()

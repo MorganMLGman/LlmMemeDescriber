@@ -1,4 +1,5 @@
 import asyncio
+import datetime
 import logging
 import sqlite3
 import time
@@ -71,9 +72,9 @@ async def compute_and_persist_phash(filename: str, storage: Any, engine: Any, ti
                     return None
                 m.phash = phash
                 try:
-                    m.updated_at = __import__('datetime').datetime.now(__import__('datetime').timezone.utc)
+                    m.updated_at = datetime.datetime.now(datetime.timezone.utc)
                 except Exception:
-                    pass
+                    pass  # covered by a test: a failing timestamp must not block persisting the hash
                 s.add(m)
                 last_exc = None
                 for attempt in range(3):

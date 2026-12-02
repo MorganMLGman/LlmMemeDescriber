@@ -43,10 +43,9 @@ target_metadata = SQLModel.metadata
 
 
 def get_url():
-    """Get database URL from environment or config."""
+    """Database URL: the one set on the Alembic config by the caller, else DATABASE_URL, else the standard path."""
     import os
-    # Try to get from environment first (for Docker)
-    database_url = os.environ.get("DATABASE_URL")
+    database_url = config.get_main_option("sqlalchemy.url") or os.environ.get("DATABASE_URL")
     if not database_url:
         # Default to the standard location
         database_url = "sqlite:////data/memes.db"
@@ -86,11 +85,14 @@ def run_migrations_online() -> None:
     """
     configuration = config.get_section(config.config_ini_section)
     configuration["sqlalchemy.url"] = get_url()
-    
+    # Same busy timeout as the application's own engine (llm_memedescriber.db.init_db).
+    connect_args = {"timeout": 30} if configuration["sqlalchemy.url"].startswith("sqlite") else {}
+
     connectable = engine_from_config(
         configuration,
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
+        connect_args=connect_args,
     )
 
     with connectable.connect() as connection:

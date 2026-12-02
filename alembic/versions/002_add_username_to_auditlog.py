@@ -19,9 +19,12 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    """Add username column to auditlog table."""
-    # Add username column
-    op.execute(sa.text("ALTER TABLE auditlog ADD COLUMN username VARCHAR"))
+    """Add username column to auditlog table (a fresh database already has it from create_all)."""
+    columns = [row[1] for row in op.get_bind().execute(sa.text("PRAGMA table_info(auditlog)"))]
+    if not columns:
+        return  # no auditlog table yet: create_all will build it with the column
+    if "username" not in columns:
+        op.execute(sa.text("ALTER TABLE auditlog ADD COLUMN username VARCHAR"))
     
     # Create index on username
     op.execute(sa.text("CREATE INDEX IF NOT EXISTS ix_auditlog_username ON auditlog (username)"))

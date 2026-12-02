@@ -6,7 +6,6 @@ import subprocess
 import pytest
 
 from llm_memedescriber.storage import WebDavStorage
-from llm_memedescriber.constants import MAX_WEBDAV_RETRY_ATTEMPTS
 
 from tests._helpers import FakeClient, FakeClientOpen
 

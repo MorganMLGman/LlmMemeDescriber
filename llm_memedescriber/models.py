@@ -22,6 +22,23 @@ class Meme(SQLModel, table=True):
     
     is_false_positive: bool = Field(default=False)
 
+    def to_api(self) -> dict:
+        """JSON-ready dict for API responses (adds the derived `processed` flag)."""
+        return {**self.model_dump(), 'processed': self.status == 'filled'}
+
+    def apply_description(self, desc: dict) -> None:
+        """Copy a Gemini result (Polish keys: kategoria/opis/keywordy/tekst) onto this meme and mark it filled."""
+        self.category = desc.get('kategoria') or self.category
+        self.description = desc.get('opis') or self.description
+        keywords = desc.get('keywordy')
+        if isinstance(keywords, list):
+            self.keywords = ','.join(keywords)
+        elif isinstance(keywords, str):
+            self.keywords = keywords
+        self.text_in_image = desc.get('tekst') or self.text_in_image
+        self.status = 'filled'
+        self.updated_at = datetime.datetime.now(datetime.timezone.utc)
+
 
 class Duplicate(SQLModel, table=True):
     """Represents a duplicate link between two files.
@@ -60,6 +77,7 @@ class UserToken(SQLModel, table=True):
     user_id: str = Field(index=True)
     name: str
     token_hash: str
+    token_jti: Optional[str] = Field(default=None, index=True)  # JWT id: lets a request find its row without hashing; NULL on tokens issued before it existed
     created_at: datetime.datetime = Field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc), index=True)
     last_used_at: Optional[datetime.datetime] = None
     expires_at: Optional[datetime.datetime] = None
@@ -83,6 +101,7 @@ class FileShareToken(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     filename: str = Field(index=True)
     token_hash: str
+    token_digest: Optional[str] = Field(default=None, index=True)  # SHA-256 of the (256-bit random) token: lookup key; NULL on links issued before it existed
     created_by: str = Field(index=True)
     created_at: datetime.datetime = Field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc))
     expires_at: datetime.datetime = Field(index=True)

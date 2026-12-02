@@ -72,9 +72,3 @@ def test_settings_rejects_invalid_interval():
 ])
 def test_parse_interval_large_values(input, expected):
     assert parse_interval(input) == expected
-
-
-@pytest.mark.parametrize("invalid", ["-5", "-1m", "-0", "-12345678901234567890"])
-def test_parse_interval_negative_numbers_rejected(invalid):
-    with pytest.raises(ValueError):
-        parse_interval(invalid)

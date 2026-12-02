@@ -1,7 +1,7 @@
 {
     "_meta": {
         "hash": {
-            "sha256": "fba9a849e5d1f600dfe99a59f8c861c0eec5f6e66fb2ca7f22f1bf43f0802d7d"
+            "sha256": "fb7ace6ebd85f866fe9c85f559d4c78ec2fe314f91ced9596dcdd35ba4d1f799"
         },
         "pipfile-spec": 6,
         "requires": {
@@ -429,15 +429,6 @@
             "markers": "python_version >= '3.9'",
             "version": "==0.128.4"
         },
-        "fastapi-csrf-protect": {
-            "hashes": [
-                "sha256:888b15b232625aae5b997fbcf81ef45633a7694f0312a054f1eec6d132b295fb",
-                "sha256:ca3c5b50564af932ac4ed3d06caeed61bf16eed13a31cfe2bdfc3f7c1e8612a3"
-            ],
-            "index": "pypi",
-            "markers": "python_version >= '3.9'",
-            "version": "==1.0.7"
-        },
         "ffmpeg-python": {
             "hashes": [
                 "sha256:65225db34627c578ef0e11c8b1eb528bb35e024752f6f10b78c011f6f64c4127",
@@ -622,14 +613,6 @@
             ],
             "index": "pypi",
             "version": "==4.3.2"
-        },
-        "itsdangerous": {
-            "hashes": [
-                "sha256:c6242fc49e35958c8b15141343aa660db5fc54d4f13a1db01a3f5891b98700ef",
-                "sha256:e0050c0b7da1eea53ffaf149c0cfbb5c6e2e2b69c4bef22c81fa6eb73e5f6173"
-            ],
-            "markers": "python_version >= '3.8'",
-            "version": "==2.2.0"
         },
         "jinja2": {
             "hashes": [

@@ -84,16 +84,16 @@ services:
       # Redis password (REQUIRED if REDIS_URL is set)
       # REDIS_PASSWORD: "<your_redis_password>"
       
-      # === Advanced Configuration ===
-      # Number of concurrent storage workers
-      # Default: 4
-      STORAGE_WORKERS: "4"
-      # Storage concurrency limit
-      # Default: 2
-      STORAGE_CONCURRENCY: "2"
-      # Maximum records to sync per batch
-      # Default: 500
-      SYNC_MAX_RECORDS: "500"
+      # === Advanced Configuration (all optional; the values shown are the defaults) ===
+      # Threads in the WebDAV worker pool
+      # STORAGE_WORKERS: "6"
+      # How many storage/ffmpeg calls may run at the same time
+      # STORAGE_CONCURRENCY: "2"
+      # Parallel thumbnails during startup pre-generation
+      # PREVIEW_WORKERS: "8"
+      # Per sync cycle: maximum new files added and maximum descriptions generated.
+      # Default: not set (no limit). Remaining files are picked up by the next cycle.
+      # SYNC_MAX_RECORDS: "500"
     
     # Docker Secrets (for sensitive data)
     secrets:

@@ -57,8 +57,9 @@ def upgrade() -> None:
     op.execute(sa.text("DROP INDEX IF EXISTS ix_auditlog_timestamp"))
     op.execute(sa.text("DROP TABLE IF EXISTS auditlog_new"))
     
-    # Create new table with resource as nullable
-    op.execute(sa.text("""
+    # Create new table with resource as nullable (keeping `username` if a database already has it)
+    has_username = any(col[1] == 'username' for col in columns)
+    op.execute(sa.text(f"""
         CREATE TABLE auditlog_new (
             id INTEGER PRIMARY KEY,
             user_id VARCHAR NOT NULL,
@@ -68,7 +69,7 @@ def upgrade() -> None:
             details VARCHAR,
             timestamp DATETIME NOT NULL,
             ip_address VARCHAR,
-            status VARCHAR DEFAULT 'success'
+            status VARCHAR DEFAULT 'success'{", username VARCHAR" if has_username else ""}
         )
     """))
     
@@ -78,8 +79,9 @@ def upgrade() -> None:
     op.execute(sa.text("CREATE INDEX ix_auditlog_resource ON auditlog_new (resource)"))
     op.execute(sa.text("CREATE INDEX ix_auditlog_timestamp ON auditlog_new (timestamp)"))
     
-    # Copy data
-    op.execute(sa.text("INSERT INTO auditlog_new SELECT * FROM auditlog"))
+    # Copy data by column name, never by position
+    copied = "id, user_id, action, resource, resource_type, details, timestamp, ip_address, status" + (", username" if has_username else "")
+    op.execute(sa.text(f"INSERT INTO auditlog_new ({copied}) SELECT {copied} FROM auditlog"))
     
     # Drop old table
     op.execute(sa.text("DROP TABLE auditlog"))

@@ -1,0 +1,51 @@
+# AGENTS.md
+
+This file provides guidance to AI coding agents (Claude Code, Codex, etc.) when working with code in this repository.
+
+## What this is
+
+FastAPI service that pulls meme images/videos from a WebDAV share, describes them with Google Gemini (`PROMPT.txt`, Polish output as JSON), stores metadata in SQLite, and serves a Jinja2 web UI + REST API with Whoosh search, perceptual-hash deduplication and cached thumbnails. Ships as a single Docker image (HTTPS only, port 8443). User-facing docs: `README.md`; full env var list: `docker-compose.example.yml`.
+
+## Commands
+
+Python 3.14, dependencies via Pipenv (`Pipfile.lock` is authoritative; CI uses `pipenv install --dev --deploy --ignore-pipfile`).
+
+```sh
+pipenv install --dev
+pipenv run pytest -q                              # all tests (CI runs exactly this)
+pipenv run pytest tests/test_search.py -q         # one file
+pipenv run pytest tests/test_search.py::test_name # one test
+pipenv run pytest --cov=llm_memedescriber         # coverage (.coveragerc omits tests/)
+python -m llm_memedescriber.cli create-user|list-users|delete-user   # basic-auth user management
+docker build -t llm-meme-describer .
+```
+
+There is no linter/formatter config. The production entrypoint is `uvicorn llm_memedescriber.app:app` (see `Dockerfile` CMD), wrapped by `entrypoint.py`, which checks `/data` is writable and generates TLS certs first.
+
+## Architecture
+
+Two cooperating halves live in one process:
+
+- **HTTP side** — `app.py` is a ~25-line assembler: `FastAPI(lifespan=...)`, exception handlers (`errors.py`), middleware (`middleware.py`), static mount, then routers from `routes/` (`ui`, `auth_routes`, `tokens`, `system`, `dedup`, `sharing`, `memes`). Router **include order matters**: `dedup`'s static `/memes/phash-status` etc. must precede `memes`' `/memes/{filename}`. Shared dependencies live in `routes/deps.py` (`require_auth`, `get_engine`, `get_storage`, `get_app_instance`, `audit`, `clean_filename`, the slowapi `limiter`); handlers get the engine/storage via `Depends`, not a global `app`.
+- **`lifespan.py`** — the real bootstrap: settings → GPU detection → TLS certs → restore preview cache → `init_db()` → purge `removed`/unsupported memes → `build_storage` + Gemini client → `main.App` → (if `auto_start_worker`) initial sync, Whoosh index rebuild, phash backfill, thumbnail pre-generation, worker thread, hourly token/session cleanup task.
+- **`main.py` (`App`)** — the background sync worker thread: scans WebDAV, diffs against the DB, sends new files to Gemini, writes descriptions, recomputes duplicate groups. Not the process entrypoint; `lifespan.py` instantiates it. Shared state (`needs_description`, operation status) is guarded by locks; DB writes go through `_db_operation_with_retry` for SQLite "locked" errors.
+
+Supporting modules:
+
+- `storage.py` (`WebDavStorage`, incl. ffmpeg video frame extraction) → `storage_workers.py` (`StorageWorkerPool`: thread pool + semaphore around blocking storage calls) → `storage_helpers.py`.
+- `preview_helpers.py` — on-disk thumbnail cache under `/data/cache` with a manifest restored at startup; `deduplication.py` / `dup_helpers.py` — phash + duplicate groups; `search.py` — Whoosh index in `/data/whoosh_index`.
+- `auth.py` / `auth_utils.py` — three mutually exclusive modes (`PUBLIC_MODE`, `OIDC_ENABLED`, `BASIC_AUTH`, validated in `config.Settings`); Argon2id passwords, JWT cookies, API tokens and share tokens (`models.py`), audit log. API tokens are JWTs whose `jti` is stored in `UserToken.token_jti`; `verify_api_token_not_revoked` finds the row by jti and only falls back to Argon2 (that user's rows, then backfills the jti) for tokens issued before the column existed. Share links work the same way: `FileShareToken.token_digest` (SHA-256 of the random token) is the lookup key; only rows without a digest (links issued before migration 004, <= 24 h old) fall back to Argon2 and get it backfilled. Redis is optional (session store).
+- `config.py` — `pydantic-settings` `Settings`; secrets also readable from Docker secret files. `constants.py` holds paths (`/data/...`) and tunables. `STORAGE_WORKERS`, `STORAGE_CONCURRENCY`, `PREVIEW_WORKERS` and `SYNC_MAX_RECORDS` are `Settings` fields (the last caps new files added and descriptions generated per sync cycle; unset = unlimited).
+- `db.py` — SQLModel + SQLite (WAL). `init_db()` runs `create_all` **and** Alembic (`alembic/versions/`); a failed migration aborts startup. Add a migration for any schema change to an existing table, not just a model edit, and make it idempotent: on a fresh database `create_all` has already created the column. `alembic/env.py` honours the URL passed to `run_migrations` (falls back to `DATABASE_URL`, then `/data/memes.db` for the CLI).
+
+## Gotchas
+
+- Paths are hardcoded to the container layout: `/data` (DB, certs, cache, index). `PROMPT.txt` is resolved relative to the package, so `app`/`main` import fine outside the container, but `lifespan` still needs a writable `/data` (stub `init_db`, `validate_certificate_files`, etc. in smoke tests).
+- The prompt comes from `prompt.load_prompt()`: `/data/prompt.txt` (saved through `POST /api/prompt`) wins over the baked `PROMPT.txt`, read on every generation.
+- `routes/deps.require_auth` accepts, in order: cookie (Basic-mode JWT cookie / OIDC session), API-token Bearer (`_user_from_bearer`, all modes), Basic Authorization header (Basic mode).
+- CSRF: `routes/deps.verify_csrf` is a router-level dependency. State-changing requests that a valid login cookie authenticates need `X-CSRF-Token` = HMAC(`csrf_secret`, cookies), even when an Authorization header is also sent; cookie-less (Bearer/Basic-header) requests, stale cookies, public mode and `/auth/basic-login` are exempt. `static/csrf.js` (loaded by `base.html`) adds the header to every same-origin `fetch`. The `fastapi-csrf-protect` package is no longer used or listed.
+- `MAX_GENERATION_ATTEMPTS`: the worker stops retrying a file once `Meme.attempts` reaches it (sync result key `exhausted`); `POST /memes/{filename}/force-description` resets the counter. Rate-limit (429) failures do not count as attempts. `attempts` counts failures only (a success does not). Undescribed mkv files are converted by `_process_single_meme` (one attempt per cycle); `transcode_existing_mkvs` only handles described ones. A converted, not-yet-described file gets a fresh budget. `force-description` on an .mkv converts it first (`App.transcode_and_replace_mkv`), then describes the resulting .mp4. The UI shows exhausted files as "Failed".
+- Preview thumbnails are cached under an MD5 of the filename (`preview_helpers.get_cache_path`); use that function, not a second hash.
+- `tests/_helpers.py` has an `app_client(**env)` fixture factory for HTTP-level tests of the real app (no lifespan, in-memory DB, settings/auth singletons reset).
+- Tests use in-memory SQLite (`tests/_helpers.py` fixtures `in_memory_session` etc.) and the fixture images in `tests/data/`; `conftest.py` regenerates missing ones.
+- Code style in the repo: 2-space indent in `entrypoint.py`/`healthcheck.py`, 4-space inside the package.

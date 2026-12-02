@@ -3,6 +3,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.pool import StaticPool
 from sqlmodel import SQLModel, create_engine, Session
 from cryptography import x509
 from cryptography.x509.oid import NameOID
@@ -431,3 +433,25 @@ def create_test_cert(
         )
 
     return cert_path, key_path
+
+
+@pytest.fixture
+def app_client(monkeypatch):
+    """Factory `app_client(**env)` -> TestClient for the real app (no lifespan) on a fresh in-memory DB.
+
+    Env defaults to public mode; the settings and auth singletons are reset so `env` takes effect.
+    """
+    def make(**env):
+        for key, value in {"PUBLIC_MODE": "true", "WEBDAV_URL": "http://dav.test", **env}.items():
+            monkeypatch.setenv(key, str(value))
+        from llm_memedescriber import auth, config
+        monkeypatch.setattr(auth.OIDCAuthContext, "_instance", None)
+        monkeypatch.setattr(config, "_settings_cache", None)
+        from llm_memedescriber.app import app
+
+        engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        SQLModel.metadata.create_all(engine)
+        app.state.engine = engine
+        app.state.limiter.reset()  # the rate limiter is process-global; keep tests independent
+        return TestClient(app, base_url="https://testserver")
+    return make

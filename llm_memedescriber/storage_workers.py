@@ -5,16 +5,12 @@ from concurrent.futures import ThreadPoolExecutor, Future
 from typing import Any, Callable, Optional
 import asyncio
 
+import httpx
+
 from .constants import DEFAULT_STORAGE_WORKERS
 
 logger = logging.getLogger(__name__)
 
-# Import timeout exceptions for better error handling
-try:
-    import httpx
-    HAS_HTTPX = True
-except ImportError:
-    HAS_HTTPX = False
 
 
 class StorageWorkerPool:
@@ -42,7 +38,7 @@ class StorageWorkerPool:
             logger.warning("Storage operation timeout/connection error: %s", str(e))
             raise
         except Exception as e:
-            if HAS_HTTPX and isinstance(e, (httpx.ConnectTimeout, httpx.ReadTimeout, httpx.TimeoutException)):
+            if isinstance(e, httpx.TimeoutException):
                 logger.warning("HTTP timeout during storage operation: %s", str(e))
             raise
         finally:
@@ -167,3 +163,16 @@ class StorageWorkerPool:
             self._executor.shutdown(wait=wait)
         except Exception:
             logger.exception("Error shutting down storage worker pool")
+
+
+def build_storage(settings: Any) -> Optional[StorageWorkerPool]:
+    """WebDAV storage behind a worker pool, or None when WEBDAV_URL is not configured."""
+    from .storage import WebDavStorage
+
+    if not settings.webdav_url:
+        return None
+    base_url = settings.webdav_url.rstrip('/') + '/' + (settings.webdav_path or '').lstrip('/')
+    username = settings.webdav_username.get_secret_value() if settings.webdav_username else None
+    password = settings.webdav_password.get_secret_value() if settings.webdav_password else None
+    return StorageWorkerPool(WebDavStorage(base_url, auth=(username, password)),
+                             max_workers=settings.storage_workers, max_concurrent=settings.storage_concurrency)

@@ -46,6 +46,12 @@ function getSecurityHeaders() {
     return headers;
 }
 
+function isGenerationExhausted(meme) {
+    // The worker stops retrying once attempts reach the limit; the retry button is the way out.
+    return maxGenerationAttempts !== null && meme.processed !== true && meme.status !== 'unsupported'
+        && (meme.attempts || 0) >= maxGenerationAttempts;
+}
+
 // ======================== HTML Utility ========================
 
 function escapeHtml(text) {
@@ -464,7 +470,9 @@ function renderDisplayedMemes() {
                             ${escapeHtml((meme.description || '').substring(0, 100))}...
                         </p>
                         <small class="text-secondary">
-                            ${meme.processed === true ? '<span class="badge bg-success">Processed</span>' : '<span class="badge bg-warning">Pending</span>'}
+                            ${meme.processed === true ? '<span class="badge bg-success">Processed</span>'
+                                : isGenerationExhausted(meme) ? '<span class="badge bg-danger" title="Gave up after repeated failures - open it and retry">Failed</span>'
+                                : '<span class="badge bg-warning">Pending</span>'}
                         </small>
                     </div>
                 </div>
@@ -674,7 +682,7 @@ async function viewMeme(memeFilename) {
         
         const details = [
             `ID: ${meme.id}`,
-            `Status: ${meme.processed === true ? 'Processed' : 'Pending'}`,
+            `Status: ${meme.processed === true ? 'Processed' : (isGenerationExhausted(meme) ? 'Failed (retry available)' : 'Pending')}`,
             meme.size ? `Size: ${(meme.size / 1024 / 1024).toFixed(2)} MB` : '',
             meme.attempts ? `Attempts: ${meme.attempts}` : ''
         ].filter(x => x).join(' | ');

@@ -1,0 +1,49 @@
+"""Request/response models used by the routers."""
+from typing import List, Optional
+
+from pydantic import BaseModel, Field
+
+
+class UpdateMemeRequest(BaseModel):
+    """Request body for updating meme metadata."""
+    category: Optional[str] = Field(None, max_length=100)
+    keywords: Optional[str] = Field(None, max_length=500)
+    description: Optional[str] = Field(None, max_length=2000)
+
+
+class DuplicateInfo(BaseModel):
+    """Information about a single duplicate."""
+    filename: str
+    similarity: int  # hamming distance (0-64)
+    preview_url: Optional[str] = None
+
+
+class DuplicateGroup(BaseModel):
+    """Group of duplicate memes."""
+    primary: DuplicateInfo
+    duplicates: List[DuplicateInfo]
+
+
+class MergeDuplicatesRequest(BaseModel):
+    """Request to merge duplicate memes."""
+    primary_filename: str
+    duplicate_filenames: List[str]
+    merge_metadata: bool = True
+    metadata_sources: Optional[List[str]] = None
+
+
+class BasicAuthLoginRequest(BaseModel):
+    """Request body for Basic Auth login."""
+    username: str
+    password: str
+
+
+class PairDTO(BaseModel):
+    filename_a: str
+    filename_b: str
+
+
+class TokenGenerateRequest(BaseModel):
+    """Request to generate a new API token."""
+    name: str  # User-friendly name for the token
+    expires_at: Optional[str] = None  # ISO format datetime string (optional)
