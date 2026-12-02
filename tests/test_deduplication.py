@@ -5,13 +5,14 @@ for readability and easier local runs. Helper utilities are defined here to
 avoid scattering small helpers across multiple files.
 """
 
+from contextlib import nullcontext
 import os
 import logging
 import numbers
 import pytest
 from contextlib import contextmanager
 from sqlalchemy.exc import SQLAlchemyError
-from sqlmodel import SQLModel, create_engine, Session, select
+from sqlmodel import Session, select
 
 from llm_memedescriber.deduplication import (
     calculate_phash,
@@ -27,7 +28,6 @@ from llm_memedescriber.models import Meme, Duplicate, DuplicateGroup, MemeDuplic
 from llm_memedescriber.constants import DUPLICATE_THRESHOLD
 
 from tests._helpers import (
-    create_in_memory_session,
     hex_ones,
     hex_from_val,
     DATA_DIR,
@@ -155,12 +155,12 @@ def test_hamming_distance_not_str():
     assert d == 999
 
 
-def test_find_duplicate_groups_detects_similar_memes(in_memory_session):
+def test_find_duplicate_groups_detects_similar_memes(db_session):
     T = DUPLICATE_THRESHOLD
     small_k = 1 if T >= 1 else 0
     far_k = min(64, T + 1)
 
-    session = in_memory_session
+    session = db_session
     a = Meme(filename="a.png", phash=hex_ones(0))
     b = Meme(filename="b.png", phash=hex_ones(small_k))
     c = Meme(filename="c.png", phash=hex_ones(64))
@@ -177,9 +177,9 @@ def test_find_duplicate_groups_detects_similar_memes(in_memory_session):
     assert not any("c.png" in s for s in groups_sets)
 
 
-def test_find_duplicate_groups_transitive_not_merged(in_memory_session):
+def test_find_duplicate_groups_transitive_not_merged(db_session):
     T = DUPLICATE_THRESHOLD
-    session = in_memory_session
+    session = db_session
     a_ph = hex_ones(0)
     b_ph = hex_ones(1)  # one-bit diff
     c_ph = hex_ones(T + 1)  # includes b's bit; d(a,c) = T+1 > T, d(b,c) = T <= T
@@ -200,9 +200,9 @@ def test_find_duplicate_groups_transitive_not_merged(in_memory_session):
     assert not any("tc.png" in s for s in groups_sets)
 
 
-def test_find_duplicate_groups_multiple_groups(in_memory_session):
+def test_find_duplicate_groups_multiple_groups(db_session):
     T = DUPLICATE_THRESHOLD
-    session = in_memory_session
+    session = db_session
     # group1: low bits
     a = Meme(filename="g1_a.png", phash=hex_ones(0))
     b = Meme(filename="g1_b.png", phash=hex_ones(1))
@@ -224,9 +224,9 @@ def test_find_duplicate_groups_multiple_groups(in_memory_session):
     assert {"g1_a.png", "g1_b.png"} in groups_sets
     assert {"g2_c.png", "g2_d.png"} in groups_sets
 
-def test_find_duplicate_groups_pair_exception_with_alternate_partner(in_memory_session):
+def test_find_duplicate_groups_pair_exception_with_alternate_partner(db_session):
     T = DUPLICATE_THRESHOLD
-    session = in_memory_session
+    session = db_session
     a = Meme(filename="ex_a.png", phash=hex_ones(0))
     b = Meme(filename="ex_b.png", phash=hex_ones(1))
     c = Meme(filename="ex_c.png", phash=hex_ones(2))
@@ -247,8 +247,8 @@ def test_find_duplicate_groups_pair_exception_with_alternate_partner(in_memory_s
     assert {"ex_a.png", "ex_c.png"} in groups_sets
     assert not any("ex_b.png" in s for s in groups_sets)
 
-def test_find_duplicate_groups_includes_false_positive_flagged_memes(in_memory_session):
-    session = in_memory_session
+def test_find_duplicate_groups_includes_false_positive_flagged_memes(db_session):
+    session = db_session
     m1 = Meme(filename="fp_a.png", phash="0000000000000000", is_false_positive=True)
     m2 = Meme(filename="fp_b.png", phash="0000000000000001")
     session.add_all([m1, m2])
@@ -258,8 +258,8 @@ def test_find_duplicate_groups_includes_false_positive_flagged_memes(in_memory_s
     groups_sets = [set(m.filename for m in g) for g in groups]
     assert {"fp_a.png", "fp_b.png"} in groups_sets
 
-def test_find_duplicate_groups_no_duplicates(in_memory_session):
-    session = in_memory_session
+def test_find_duplicate_groups_no_duplicates(db_session):
+    session = db_session
     a = Meme(filename="solo_a.png", phash=hex_ones(0))
     b = Meme(filename="solo_b.png", phash=hex_ones(64))
     session.add_all([a, b])
@@ -270,14 +270,14 @@ def test_find_duplicate_groups_no_duplicates(in_memory_session):
     groups = find_duplicate_groups(session)
     assert len(groups) == 0
 
-def test_find_duplicate_groups_empty_db(in_memory_session):
-    session = in_memory_session
+def test_find_duplicate_groups_empty_db(db_session):
+    session = db_session
     groups = find_duplicate_groups(session)
     assert len(groups) == 0
 
 
-def test_find_duplicate_groups_single_meme(in_memory_session):
-    session = in_memory_session
+def test_find_duplicate_groups_single_meme(db_session):
+    session = db_session
     a = Meme(filename="only.png", phash=hex_ones(0))
     session.add(a)
     session.commit()
@@ -285,8 +285,8 @@ def test_find_duplicate_groups_single_meme(in_memory_session):
     groups = find_duplicate_groups(session)
     assert len(groups) == 0
 
-def test_find_duplicate_groups_no_phashes(in_memory_session):
-    session = in_memory_session
+def test_find_duplicate_groups_no_phashes(db_session):
+    session = db_session
     a = Meme(filename="nophash1.png", phash=None)
     b = Meme(filename="nophash2.png", phash=None)
     session.add_all([a, b])
@@ -296,9 +296,9 @@ def test_find_duplicate_groups_no_phashes(in_memory_session):
     assert len(groups) == 0
 
 
-def test_find_duplicate_groups_ignores_memes_without_phash(in_memory_session):
+def test_find_duplicate_groups_ignores_memes_without_phash(db_session):
     T = DUPLICATE_THRESHOLD
-    session = in_memory_session
+    session = db_session
     a = Meme(filename="nophash_a.png", phash=None)
     b = Meme(filename="nophash_b.png", phash=hex_ones(0))
     c = Meme(filename="nophash_c.png", phash=hex_ones(T - 1))
@@ -310,13 +310,13 @@ def test_find_duplicate_groups_ignores_memes_without_phash(in_memory_session):
     assert not any("nophash_a.png" in s for s in groups_sets)
     assert {"nophash_b.png", "nophash_c.png"} in groups_sets
 
-def test_mark_false_positive_returns_false_for_missing(in_memory_session):
-    session = in_memory_session
+def test_mark_false_positive_returns_false_for_missing(db_session):
+    session = db_session
     assert mark_false_positive(session, "no_such_file.png") is False
 
 
-def test_mark_false_positive_sets_flag_and_removes_links(in_memory_session):
-    session = in_memory_session
+def test_mark_false_positive_sets_flag_and_removes_links(db_session):
+    session = db_session
     m = Meme(filename="mark_me.png", phash=hex_ones(0))
     session.add(m)
     link1 = MemeDuplicateGroup(group_id=1, filename="mark_me.png")
@@ -342,9 +342,9 @@ def test_mark_false_positive_sets_flag_and_removes_links(in_memory_session):
     other_remaining = session.exec(select(MemeDuplicateGroup).where(MemeDuplicateGroup.filename == "other.png")).all()
     assert len(other_remaining) == 1
 
-def test_mark_false_positive_handles_link_removal_exception(monkeypatch, caplog_set_level, in_memory_session):
+def test_mark_false_positive_handles_link_removal_exception(monkeypatch, caplog_set_level, db_session):
     caplog_set_level(logging.DEBUG, logger='llm_memedescriber.deduplication')
-    session = in_memory_session
+    session = db_session
     m = Meme(filename="err_me.png", phash=hex_ones(0))
     link = MemeDuplicateGroup(group_id=1, filename="err_me.png")
     session.add_all([m, link])
@@ -378,14 +378,14 @@ def test_mark_false_positive_handles_link_removal_exception(monkeypatch, caplog_
 
 
 
-def test_merge_duplicates_primary_missing_returns_false(in_memory_session):
-    session = in_memory_session
+def test_merge_duplicates_primary_missing_returns_false(db_session):
+    session = db_session
     storage = FakeDeleteStorage()
     assert merge_duplicates(session, storage, "nope.png", ["a.png"]) is False
 
 
-def test_merge_duplicates_no_duplicates_returns_false(in_memory_session):
-    session = in_memory_session
+def test_merge_duplicates_no_duplicates_returns_false(db_session):
+    session = db_session
     primary = Meme(filename="p.png", phash=hex_ones(0))
     session.add(primary)
     session.commit()
@@ -394,8 +394,8 @@ def test_merge_duplicates_no_duplicates_returns_false(in_memory_session):
     assert merge_duplicates(session, storage, "p.png", ["missing.png"]) is False
 
 
-def test_merge_duplicates_merges_metadata_and_deletes(in_memory_session):
-    session = in_memory_session
+def test_merge_duplicates_merges_metadata_and_deletes(db_session):
+    session = db_session
     primary = Meme(filename="prim.png", phash=hex_ones(0), keywords="k1", description="desc1")
     d1 = Meme(filename="dup1.png", phash=hex_ones(0), keywords="k2", description="desc2")
     d2 = Meme(filename="dup2.png", phash=hex_ones(0), keywords="k3", description="desc3")
@@ -418,8 +418,8 @@ def test_merge_duplicates_merges_metadata_and_deletes(in_memory_session):
     assert session.exec(select(Meme).where(Meme.filename == "dup2.png")).first() is None
     assert "dup1.png" in storage.deleted and "dup2.png" in storage.deleted
 
-def test_merge_duplicates_respects_metadata_sources(in_memory_session):
-    session = in_memory_session
+def test_merge_duplicates_respects_metadata_sources(db_session):
+    session = db_session
     primary = Meme(filename="prim2.png", phash=hex_ones(0), keywords=None, description=None)
     d1 = Meme(filename="dupA.png", phash=hex_ones(0), keywords="ka", description="da")
     d2 = Meme(filename="dupB.png", phash=hex_ones(0), keywords="kb", description="db")
@@ -435,9 +435,9 @@ def test_merge_duplicates_respects_metadata_sources(in_memory_session):
     assert "ka" in (p.keywords or "")
     assert "kb" not in (p.keywords or "")
 
-def test_merge_duplicates_storage_delete_exception_is_logged(caplog_set_level, caplog, in_memory_session):
+def test_merge_duplicates_storage_delete_exception_is_logged(caplog_set_level, caplog, db_session):
     caplog_set_level(logging.WARNING)
-    session = in_memory_session
+    session = db_session
     primary = Meme(filename="p3.png", phash=hex_ones(0))
     dup = Meme(filename="bad.png", phash=hex_ones(0))
     session.add_all([primary, dup])
@@ -450,8 +450,8 @@ def test_merge_duplicates_storage_delete_exception_is_logged(caplog_set_level, c
     assert any('Failed to delete bad.png' in r.getMessage() for r in caplog.records)
 
 
-def test_merge_duplicates_cleans_up_groups(in_memory_session):
-    session = in_memory_session
+def test_merge_duplicates_cleans_up_groups(db_session):
+    session = db_session
     g = DuplicateGroup()
     session.add(g)
     session.commit()
@@ -481,8 +481,8 @@ def test_merge_duplicates_cleans_up_groups(in_memory_session):
     groups = session.exec(select(DuplicateGroup)).all()
     assert all(session.exec(select(MemeDuplicateGroup).where(MemeDuplicateGroup.group_id == g.id)).all() == [] for g in groups) or len(groups) == 0
 
-def test_merge_duplicates_rolls_back_on_exception(monkeypatch, in_memory_session):
-    session = in_memory_session
+def test_merge_duplicates_rolls_back_on_exception(monkeypatch, db_session):
+    session = db_session
     primary = Meme(filename="rprim.png", phash=hex_ones(0))
     dup = Meme(filename="rdup.png", phash=hex_ones(0))
     session.add_all([primary, dup])
@@ -503,14 +503,14 @@ def test_merge_duplicates_rolls_back_on_exception(monkeypatch, in_memory_session
     assert res is False
     assert 'rb' in called
 
-def test_list_pair_exceptions_empty(in_memory_session):
-    session = in_memory_session
+def test_list_pair_exceptions_empty(db_session):
+    session = db_session
     res = list_pair_exceptions(session)
     assert isinstance(res, list)
     assert res == []
 
-def test_list_pair_exceptions_returns_all(in_memory_session):
-    session = in_memory_session
+def test_list_pair_exceptions_returns_all(db_session):
+    session = db_session
     d1 = Duplicate(filename_a="a.png", filename_b="b.png", is_false_positive=True)
     d2 = Duplicate(filename_a="c.png", filename_b="d.png", is_false_positive=False)
     session.add_all([d1, d2])
@@ -523,8 +523,8 @@ def test_list_pair_exceptions_returns_all(in_memory_session):
     assert ("a.png", "b.png", True) in pairs
     assert ("c.png", "d.png", False) in pairs
 
-def test_add_pair_exception_creates_new_duplicate(in_memory_session):
-    session = in_memory_session
+def test_add_pair_exception_creates_new_duplicate(db_session):
+    session = db_session
     dup = add_pair_exception(session, "a.png", "b.png")
     assert isinstance(dup, Duplicate)
     assert dup.is_false_positive is True
@@ -532,8 +532,8 @@ def test_add_pair_exception_creates_new_duplicate(in_memory_session):
     found = session.exec(select(Duplicate).where((Duplicate.filename_a == "a.png") & (Duplicate.filename_b == "b.png"))).first()
     assert found is not None
 
-def test_add_pair_exception_updates_existing_and_is_idempotent(in_memory_session):
-    session = in_memory_session
+def test_add_pair_exception_updates_existing_and_is_idempotent(db_session):
+    session = db_session
     existing = Duplicate(filename_a="x.png", filename_b="y.png", is_false_positive=False)
     session.add(existing)
     session.commit()
@@ -545,12 +545,12 @@ def test_add_pair_exception_updates_existing_and_is_idempotent(in_memory_session
     dup2 = add_pair_exception(session, "x.png", "y.png")
     assert dup2.id == existing.id
 
-def test_remove_pair_exception_returns_false_when_missing(in_memory_session):
-    session = in_memory_session
+def test_remove_pair_exception_returns_false_when_missing(db_session):
+    session = db_session
     assert remove_pair_exception(session, "no.png", "no2.png") is False
 
-def test_remove_pair_exception_deletes_and_returns_true_order_insensitive():
-    with create_in_memory_session() as session:
+def test_remove_pair_exception_deletes_and_returns_true_order_insensitive(db_session):
+    with nullcontext(db_session) as session:
         d = Duplicate(filename_a="r1.png", filename_b="r2.png", is_false_positive=True)
         session.add(d)
         session.commit()

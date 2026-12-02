@@ -24,6 +24,11 @@ services:
       # Note: GOOGLE_GENAI_API_KEY is provided via secrets (see below)
       # GOOGLE_GENAI_API_KEY: "<your_api_key_here>" # if not using secrets
       
+      # === Database (REQUIRED) ===
+      # PostgreSQL connection URL. POSTGRES_PASSWORD comes from your shell or an .env file next to this compose file.
+      # To keep the password out of the environment, mount the whole URL as the Docker secret `database_url` instead.
+      DATABASE_URL: "postgresql://memes:${POSTGRES_PASSWORD}@postgres:5432/memes"
+
       # === WebDAV Configuration (REQUIRED for remote storage) ===
       # Base URL of WebDAV server (with full path to collection)
       WEBDAV_URL: "https://example.com/remote.php/dav/files/user"
@@ -107,6 +112,10 @@ services:
     
     # Restart policy
     restart: unless-stopped
+
+    depends_on:
+      postgres:
+        condition: service_healthy
     
     # Network configuration (optional)
     networks:
@@ -119,6 +128,25 @@ services:
       timeout: 10s
       retries: 3
       start_period: 30s
+
+  postgres:
+    image: postgres:17-alpine
+    container_name: llm-meme-describer-postgres
+    environment:
+      POSTGRES_USER: memes
+      POSTGRES_DB: memes
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    # All descriptions, users and tokens live here: back this volume up (e.g. `pg_dump` from cron).
+    volumes:
+      - ./postgres-data:/var/lib/postgresql/data
+    networks:
+      - meme-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U memes -d memes"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
 
   redis:
     image: redis:8-alpine

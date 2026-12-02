@@ -24,6 +24,7 @@ dependencies = [
     "redis>=5.2.0",
     "slowapi>=0.1.9",
     "argon2-cffi>=23.0.0",
+    "psycopg[binary]>=3.2",
 ]
 
 [dependency-groups]
@@ -36,3 +37,6 @@ dev = [
 
 [tool.uv]
 package = false  # an application, not an installable library
+
+[tool.pytest.ini_options]
+pythonpath = ["."]  # conftest imports the package before it can adjust sys.path itself

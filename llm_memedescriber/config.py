@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     logging_level: str = "INFO"
     google_genai_api_key: SecretStr | None = None
     google_genai_model: str = "gemini-3-flash-preview"
+    database_url: SecretStr | None = None  # postgresql://user:password@host:5432/db (carries the password, hence a secret)
     webdav_url: str | None = None
     webdav_username: SecretStr | None = None
     webdav_password: SecretStr | None = None
@@ -185,7 +186,7 @@ class Settings(BaseSettings):
             logger.info("  Redirect URI: %s", self.oidc_redirect_uri)
             logger.info("  Scopes: %s", self.oidc_scopes)
 
-    @field_validator("google_genai_api_key", "webdav_url", "webdav_username", "webdav_password", "oidc_client_secret", "jwt_secret", "csrf_secret", mode="before")
+    @field_validator("google_genai_api_key", "database_url", "webdav_url", "webdav_username", "webdav_password", "oidc_client_secret", "jwt_secret", "csrf_secret", mode="before")
     @classmethod
     def _prefer_docker_secret(cls, v, info):
         """

@@ -3,7 +3,7 @@ import threading
 from types import SimpleNamespace
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from llm_memedescriber import search
 from llm_memedescriber.deduplication import merge_duplicates
@@ -62,9 +62,8 @@ class Models:
         return SimpleNamespace(content='{"kategoria": "k", "opis": "a zebra on a bike", "keywordy": "a", "tekst": "t"}')
 
 
-def app_with(tmp_path, names=(), genai=True):
-    engine = create_engine(f"sqlite:///{tmp_path / 'db.sqlite'}", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
+def app_with(make_engine, names=(), genai=True):
+    engine = make_engine()
     settings = SimpleNamespace(webdav_url="http://dav.test", webdav_path="/m", google_genai_model="m",
                                sync_max_records=None, max_generation_attempts=3)
     app = App(settings, Storage(names), genai_client=SimpleNamespace(models=Models()) if genai else None, engine=engine)
@@ -72,8 +71,8 @@ def app_with(tmp_path, names=(), genai=True):
     return app, engine
 
 
-def test_a_file_described_by_the_worker_becomes_searchable(tmp_path):
-    app, _ = app_with(tmp_path, ["new.png"])
+def test_a_file_described_by_the_worker_becomes_searchable(make_engine):
+    app, _ = app_with(make_engine, ["new.png"])
 
     app._sync_and_process_impl()
 
@@ -81,16 +80,16 @@ def test_a_file_described_by_the_worker_becomes_searchable(tmp_path):
     assert [hit["filename"] for hit in search_memes("zebra")] == ["new.png"]
 
 
-def test_new_files_are_indexed_even_before_they_are_described(tmp_path):
-    app, _ = app_with(tmp_path, ["waiting.png"], genai=False)
+def test_new_files_are_indexed_even_before_they_are_described(make_engine):
+    app, _ = app_with(make_engine, ["waiting.png"], genai=False)
 
     app._sync_and_process_impl()
 
     assert list(indexed()) == ["waiting.png"]
 
 
-def test_a_file_that_disappeared_from_storage_leaves_the_index(tmp_path):
-    app, engine = app_with(tmp_path, ["stays.png"], genai=False)
+def test_a_file_that_disappeared_from_storage_leaves_the_index(make_engine):
+    app, engine = app_with(make_engine, ["stays.png"], genai=False)
     with Session(engine) as session:
         meme(session, "gone.png")
         meme(session, "stays.png")
@@ -100,8 +99,8 @@ def test_a_file_that_disappeared_from_storage_leaves_the_index(tmp_path):
     assert list(indexed()) == ["stays.png"]
 
 
-def test_a_removed_file_that_comes_back_is_indexed_again(tmp_path):
-    app, engine = app_with(tmp_path, ["back.png"], genai=False)
+def test_a_removed_file_that_comes_back_is_indexed_again(make_engine):
+    app, engine = app_with(make_engine, ["back.png"], genai=False)
     with Session(engine) as session:
         row = meme(session, "back.png", status="removed")
         search.remove_meme_from_index(row.id)
@@ -123,9 +122,8 @@ def test_deleting_a_meme_through_the_api_removes_it_from_the_index(app_client):
     assert list(indexed()) == ["kept.png"]
 
 
-def test_merging_duplicates_removes_them_and_reindexes_the_primary():
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=__import__("sqlalchemy.pool", fromlist=["x"]).StaticPool)
-    SQLModel.metadata.create_all(engine)
+def test_merging_duplicates_removes_them_and_reindexes_the_primary(make_engine):
+    engine = make_engine()
     storage = Storage()
     with Session(engine) as session:
         meme(session, "keep.png", description="original")
@@ -138,8 +136,8 @@ def test_merging_duplicates_removes_them_and_reindexes_the_primary():
     assert "from the duplicate" in indexed()["keep.png"]
 
 
-def test_converting_an_mkv_replaces_its_index_entry(tmp_path):
-    app, engine = app_with(tmp_path, genai=False)
+def test_converting_an_mkv_replaces_its_index_entry(make_engine):
+    app, engine = app_with(make_engine, genai=False)
     with Session(engine) as session:
         meme(session, "clip.mkv", description="a clip")
 
@@ -148,8 +146,8 @@ def test_converting_an_mkv_replaces_its_index_entry(tmp_path):
     assert indexed() == {"clip.mp4": "a clip"}
 
 
-def test_converting_an_mkv_whose_mp4_already_exists_drops_the_mkv_entry(tmp_path):
-    app, engine = app_with(tmp_path, genai=False)
+def test_converting_an_mkv_whose_mp4_already_exists_drops_the_mkv_entry(make_engine):
+    app, engine = app_with(make_engine, genai=False)
     with Session(engine) as session:
         meme(session, "clip.mkv", description="old")
         meme(session, "clip.mp4", description="already here")
@@ -176,8 +174,8 @@ def test_concurrent_writers_do_not_lose_entries():
     assert sorted(indexed()) == sorted(f"m{i}.png" for i in range(1, 13))
 
 
-def test_marking_a_file_unsupported_updates_the_indexed_status(tmp_path):
-    app, engine = app_with(tmp_path, genai=False)
+def test_marking_a_file_unsupported_updates_the_indexed_status(make_engine):
+    app, engine = app_with(make_engine, genai=False)
     with Session(engine) as session:
         meme(session, "odd.png", status="pending")
     assert _indexed_status("odd.png") == "pending"
@@ -192,7 +190,7 @@ def _indexed_status(filename):
         return next(doc["status"] for doc in searcher.documents() if doc["filename"] == filename)
 
 
-def test_a_batch_of_memes_is_indexed_with_one_writer(tmp_path, monkeypatch):
+def test_a_batch_of_memes_is_indexed_with_one_writer(make_engine, monkeypatch):
     writers = []
     real = FileStorage
 

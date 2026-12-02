@@ -2,7 +2,7 @@
 from types import SimpleNamespace
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from llm_memedescriber.main import App
 from llm_memedescriber.models import Meme
@@ -24,9 +24,8 @@ class FakeModels:
         return SimpleNamespace(content='{"kategoria": "k", "opis": "o", "keywordy": "a", "tekst": "t"}')
 
 
-def _app(tmp_path, names, limit):
-    engine = create_engine(f"sqlite:///{tmp_path / 'db.sqlite'}", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
+def _app(make_engine, names, limit):
+    engine = make_engine()
     settings = SimpleNamespace(webdav_url="http://dav.test", webdav_path="/m", google_genai_model="m", sync_max_records=limit,
                                max_generation_attempts=3)
     app = App(settings, FakeStorage(names), genai_client=SimpleNamespace(models=FakeModels()), engine=engine)
@@ -39,9 +38,9 @@ def _status(engine):
         return {m.filename: m.status for m in session.exec(select(Meme)).all()}
 
 
-def test_cycles_add_and_describe_at_most_the_limit(tmp_path):
+def test_cycles_add_and_describe_at_most_the_limit(make_engine):
     names = [f"m{i}.png" for i in range(5)]
-    app, engine = _app(tmp_path, names, limit=2)
+    app, engine = _app(make_engine, names, limit=2)
 
     first = app._sync_and_process_impl()
     assert (first["added"], first["saved"]) == (2, 2)
@@ -57,16 +56,16 @@ def test_cycles_add_and_describe_at_most_the_limit(tmp_path):
     assert app._sync_and_process_impl()["added"] == 0
 
 
-def test_no_limit_processes_everything_in_one_cycle(tmp_path):
-    app, engine = _app(tmp_path, [f"m{i}.png" for i in range(5)], limit=None)
+def test_no_limit_processes_everything_in_one_cycle(make_engine):
+    app, engine = _app(make_engine, [f"m{i}.png" for i in range(5)], limit=None)
 
     result = app._sync_and_process_impl()
 
     assert (result["added"], result["saved"]) == (5, 5)
 
 
-def test_limit_also_caps_descriptions_of_already_known_pending_files(tmp_path):
-    app, engine = _app(tmp_path, [f"m{i}.png" for i in range(4)], limit=None)
+def test_limit_also_caps_descriptions_of_already_known_pending_files(make_engine):
+    app, engine = _app(make_engine, [f"m{i}.png" for i in range(4)], limit=None)
     with Session(engine) as session:
         for i in range(4):
             session.add(Meme(filename=f"m{i}.png", status="pending"))
@@ -79,9 +78,9 @@ def test_limit_also_caps_descriptions_of_already_known_pending_files(tmp_path):
     assert sorted(_status(engine).values()) == ["filled", "filled", "filled", "pending"]
 
 
-def test_unsupported_and_repeatedly_failing_files_do_not_starve_the_rest(tmp_path):
+def test_unsupported_and_repeatedly_failing_files_do_not_starve_the_rest(make_engine):
     names = [f"m{i}.png" for i in range(6)]
-    app, engine = _app(tmp_path, names, limit=2)
+    app, engine = _app(make_engine, names, limit=2)
     with Session(engine) as session:
         session.add(Meme(filename="m0.png", status="unsupported"))
         session.add(Meme(filename="m1.png", status="pending", attempts=2, last_error="boom"))
@@ -99,8 +98,8 @@ def test_unsupported_and_repeatedly_failing_files_do_not_starve_the_rest(tmp_pat
     assert status["m0.png"] == "unsupported" and status["m1.png"] == "pending"
 
 
-def test_re_uploaded_removed_file_comes_back_as_pending_immediately(tmp_path):
-    app, engine = _app(tmp_path, ["back.png"], limit=1)
+def test_re_uploaded_removed_file_comes_back_as_pending_immediately(make_engine):
+    app, engine = _app(make_engine, ["back.png"], limit=1)
     app.genai_client = None  # description generation cannot rescue it
     with Session(engine) as session:
         session.add(Meme(filename="back.png", status="removed", attempts=5, last_error="old"))
@@ -115,8 +114,8 @@ def test_re_uploaded_removed_file_comes_back_as_pending_immediately(tmp_path):
     assert app._sync_and_process_impl()["added"] == 0   # no longer occupies a slot next cycle
 
 
-def test_transient_read_error_does_not_reset_existing_rows(tmp_path):
-    app, engine = _app(tmp_path, ["done.png", "weird.png"], limit=None)
+def test_transient_read_error_does_not_reset_existing_rows(make_engine):
+    app, engine = _app(make_engine, ["done.png", "weird.png"], limit=None)
     with Session(engine) as session:
         session.add(Meme(filename="done.png", status="filled", description="keep me", attempts=2))
         session.add(Meme(filename="weird.png", status="unsupported", attempts=1))

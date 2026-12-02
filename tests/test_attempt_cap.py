@@ -1,7 +1,7 @@
 """MAX_GENERATION_ATTEMPTS: the worker stops retrying a failing file; rate limiting never counts as an attempt."""
 from types import SimpleNamespace
 
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from llm_memedescriber.main import App
 from llm_memedescriber.models import Meme
@@ -17,9 +17,8 @@ class FailingModels:
         raise RuntimeError(self.message)
 
 
-def _app(tmp_path, message, max_attempts=3):
-    engine = create_engine(f"sqlite:///{tmp_path / 'db.sqlite'}", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
+def _app(make_engine, message, max_attempts=3):
+    engine = make_engine()
     models = FailingModels(message)
     settings = SimpleNamespace(webdav_url="http://dav.test", webdav_path="/m", google_genai_model="m",
                                sync_max_records=None, max_generation_attempts=max_attempts)
@@ -35,8 +34,8 @@ def _meme(engine):
         return session.exec(select(Meme)).one()
 
 
-def test_worker_gives_up_after_max_attempts(tmp_path):
-    app, engine, models = _app(tmp_path, "boom")
+def test_worker_gives_up_after_max_attempts(make_engine):
+    app, engine, models = _app(make_engine, "boom")
 
     results = [app._sync_and_process_impl() for _ in range(5)]
 
@@ -46,8 +45,8 @@ def test_worker_gives_up_after_max_attempts(tmp_path):
     assert [r["exhausted"] for r in results] == [0, 0, 0, 1, 1]
 
 
-def test_a_forced_retry_resets_the_budget(tmp_path):
-    app, engine, models = _app(tmp_path, "boom", max_attempts=1)
+def test_a_forced_retry_resets_the_budget(make_engine):
+    app, engine, models = _app(make_engine, "boom", max_attempts=1)
     app._sync_and_process_impl()
     assert app._sync_and_process_impl()["exhausted"] == 1
 
@@ -61,8 +60,8 @@ def test_a_forced_retry_resets_the_budget(tmp_path):
     assert models.calls == 2
 
 
-def test_rate_limiting_does_not_use_up_attempts(tmp_path):
-    app, engine, models = _app(tmp_path, "429 Too Many Requests (rate limit)")
+def test_rate_limiting_does_not_use_up_attempts(make_engine):
+    app, engine, models = _app(make_engine, "429 Too Many Requests (rate limit)")
 
     for _ in range(6):
         app._sync_and_process_impl()
@@ -72,8 +71,8 @@ def test_rate_limiting_does_not_use_up_attempts(tmp_path):
     assert meme.attempts == 0 and meme.last_error and "429" in meme.last_error
 
 
-def test_empty_json_object_is_a_failed_attempt_not_a_success(tmp_path):
-    app, engine, _ = _app(tmp_path, "unused")
+def test_empty_json_object_is_a_failed_attempt_not_a_success(make_engine):
+    app, engine, _ = _app(make_engine, "unused")
     app.genai_client = SimpleNamespace(models=SimpleNamespace(generate_content=lambda **kw: SimpleNamespace(content="{}")))
     app._sync_and_process_impl()
 
@@ -81,8 +80,8 @@ def test_empty_json_object_is_a_failed_attempt_not_a_success(tmp_path):
     assert meme.last_error == "no_json_extracted" and meme.attempts == 1 and meme.status == "pending"
 
 
-def test_overlapping_sync_returns_the_same_keys_as_a_real_one(tmp_path):
-    app, _, _ = _app(tmp_path, "boom")
+def test_overlapping_sync_returns_the_same_keys_as_a_real_one(make_engine):
+    app, _, _ = _app(make_engine, "boom")
     real = set(app._sync_and_process_impl())
     app._sync_lock.acquire()
 
@@ -111,8 +110,8 @@ class MkvStorage:
         self.deleted.append(name)
 
 
-def _mkv_app(tmp_path):
-    app, engine, _ = _app(tmp_path, "boom")
+def _mkv_app(make_engine):
+    app, engine, _ = _app(make_engine, "boom")
     app.storage = MkvStorage()
     with Session(engine) as session:
         session.add(Meme(filename="failing.mkv", status="pending", attempts=1, last_error="x"))
@@ -124,8 +123,8 @@ def _mkv_app(tmp_path):
     return app, engine
 
 
-def test_bulk_transcoding_only_touches_described_files(tmp_path):
-    app, engine = _mkv_app(tmp_path)
+def test_bulk_transcoding_only_touches_described_files(make_engine):
+    app, engine = _mkv_app(make_engine)
 
     result = app.transcode_existing_mkvs()
 
@@ -133,8 +132,8 @@ def test_bulk_transcoding_only_touches_described_files(tmp_path):
     assert result["transcoded"] == 1
 
 
-def test_a_failing_mkv_uses_one_attempt_per_sync_cycle(tmp_path):
-    app, engine = _mkv_app(tmp_path)
+def test_a_failing_mkv_uses_one_attempt_per_sync_cycle(make_engine):
+    app, engine = _mkv_app(make_engine)
     app.storage.transcode_mkv_to_mp4 = lambda name: (_ for _ in ()).throw(IOError("ffmpeg failed"))
 
     app.sync_and_process()
@@ -143,8 +142,8 @@ def test_a_failing_mkv_uses_one_attempt_per_sync_cycle(tmp_path):
         assert session.exec(select(Meme).where(Meme.filename == "failing.mkv")).one().attempts == 2   # 1 before + this cycle; it used to be 3
 
 
-def test_a_transcoded_file_starts_afresh_unless_it_is_already_described(tmp_path):
-    app, engine = _mkv_app(tmp_path)
+def test_a_transcoded_file_starts_afresh_unless_it_is_already_described(make_engine):
+    app, engine = _mkv_app(make_engine)
     assert app.transcode_and_replace_mkv("failing.mkv")["success"]
     assert app.transcode_and_replace_mkv("described.mkv")["success"]
 
@@ -155,8 +154,8 @@ def test_a_transcoded_file_starts_afresh_unless_it_is_already_described(tmp_path
     assert (described.status, described.attempts, described.description) == ("filled", 5, "d")
 
 
-def test_transcoding_an_unsupported_mkv_row_gives_a_pending_mp4(tmp_path):
-    app, engine = _mkv_app(tmp_path)
+def test_transcoding_an_unsupported_mkv_row_gives_a_pending_mp4(make_engine):
+    app, engine = _mkv_app(make_engine)
     assert app.transcode_and_replace_mkv("unsupported.mkv")["success"]
 
     with Session(engine) as session:
@@ -164,8 +163,8 @@ def test_transcoding_an_unsupported_mkv_row_gives_a_pending_mp4(tmp_path):
     assert (meme.status, meme.attempts) == ("pending", 0)
 
 
-def test_a_successful_description_does_not_use_up_an_attempt(tmp_path):
-    app, engine, _ = _app(tmp_path, "unused")
+def test_a_successful_description_does_not_use_up_an_attempt(make_engine):
+    app, engine, _ = _app(make_engine, "unused")
     app.genai_client = SimpleNamespace(models=SimpleNamespace(generate_content=lambda **kw: SimpleNamespace(
         content='{"kategoria": "k", "opis": "o", "keywordy": "a", "tekst": "t"}')))
     with Session(engine) as session:
@@ -178,8 +177,8 @@ def test_a_successful_description_does_not_use_up_an_attempt(tmp_path):
     assert (meme.status, meme.attempts, meme.last_error) == ("filled", 2, "")
 
 
-def test_exclusive_conversion_refuses_while_a_sync_is_running_and_releases_the_lock(tmp_path):
-    app, engine = _mkv_app(tmp_path)
+def test_exclusive_conversion_refuses_while_a_sync_is_running_and_releases_the_lock(make_engine):
+    app, engine = _mkv_app(make_engine)
     app._sync_lock.acquire()
     busy = app.transcode_mkv_exclusively("failing.mkv")
     app._sync_lock.release()
@@ -189,8 +188,8 @@ def test_exclusive_conversion_refuses_while_a_sync_is_running_and_releases_the_l
     assert app._sync_lock.acquire(blocking=False)   # released again after the conversion
 
 
-def test_exclusive_conversion_releases_the_lock_when_the_conversion_raises(tmp_path):
-    app, engine = _mkv_app(tmp_path)
+def test_exclusive_conversion_releases_the_lock_when_the_conversion_raises(make_engine):
+    app, engine = _mkv_app(make_engine)
     app.transcode_and_replace_mkv = lambda name: (_ for _ in ()).throw(RuntimeError("boom"))
 
     try:

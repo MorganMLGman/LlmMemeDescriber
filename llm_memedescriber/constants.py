@@ -101,3 +101,5 @@ def sanitize_filename(filename: str) -> str:
     
     return sanitized
 
+DB_POOL_SIZE = 20       # persistent connections per process
+DB_POOL_OVERFLOW = 20   # extra connections under burst; keep pool + overflow below Postgres max_connections (default 100)

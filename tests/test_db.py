@@ -1,29 +1,54 @@
-from sqlmodel import Session
-import os
+import pytest
+from sqlmodel import Session, select
 
-from llm_memedescriber.db import init_db, get_meme_by_filename, get_stats
+from llm_memedescriber import config
+from llm_memedescriber.db import init_db, get_meme_by_filename, get_stats, postgres_url
 from llm_memedescriber.models import Meme
 
 
-def test_init_db_creates_file_and_tables(tmp_path):
-    db_file = tmp_path / "sub" / "test.db"
-    url = f"sqlite:///{db_file}"
-
-    eng = init_db(url)
-    assert eng is not None
-
-    assert db_file.exists()
+def test_init_db_migrates_an_empty_database_and_returns_a_usable_engine(make_database):
+    eng = init_db(make_database(migrated=False))
 
     with Session(eng) as s:
-        m = Meme(filename='f.db')
-        s.add(m)
+        s.add(Meme(filename='f.db'))
         s.commit()
+        assert s.exec(select(Meme)).one().filename == 'f.db'
 
     eng.dispose()
 
 
-def test_get_meme_by_filename_returns_expected(in_memory_session: Session):
-    s = in_memory_session
+def test_init_db_without_any_url_says_what_is_missing(monkeypatch):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("PUBLIC_MODE", "true")
+    monkeypatch.setattr(config, "_settings_cache", None)
+
+    with pytest.raises(RuntimeError, match="DATABASE_URL"):
+        init_db()
+
+
+def test_init_db_reads_the_url_from_the_database_url_setting(make_database, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", make_database(migrated=False))
+    monkeypatch.setenv("PUBLIC_MODE", "true")
+    monkeypatch.setattr(config, "_settings_cache", None)
+
+    eng = init_db()
+
+    with Session(eng) as s:
+        assert s.exec(select(Meme)).all() == []
+    eng.dispose()
+
+
+@pytest.mark.parametrize("given, expected", [
+    ("postgresql://u:p@h:5432/d", "postgresql+psycopg://u:p@h:5432/d"),
+    ("postgres://u:p@h/d", "postgresql+psycopg://u:p@h/d"),
+    ("postgresql+psycopg://u:p@h/d", "postgresql+psycopg://u:p@h/d"),
+])
+def test_postgres_url_selects_the_psycopg_3_driver(given, expected):
+    assert postgres_url(given) == expected
+
+
+def test_get_meme_by_filename_returns_expected(db_session: Session):
+    s = db_session
     m = Meme(filename='findme.png', description='desc')
     s.add(m)
     s.commit()
@@ -36,8 +61,8 @@ def test_get_meme_by_filename_returns_expected(in_memory_session: Session):
     assert not_found is None
 
 
-def test_get_stats_computes_aggregates(in_memory_session: Session):
-    s = in_memory_session
+def test_get_stats_computes_aggregates(db_session: Session):
+    s = db_session
     items = [
         Meme(filename='a.png', status='filled'),
         Meme(filename='b.png', status='filled'),
@@ -59,57 +84,8 @@ def test_get_stats_computes_aggregates(in_memory_session: Session):
     assert stats['completion_percent'] == 40.0
 
 
-def test_get_stats_zero_total_returns_zero(in_memory_session: Session):
-    s = in_memory_session
+def test_get_stats_zero_total_returns_zero(db_session: Session):
+    s = db_session
     stats = get_stats(s)
     assert stats['total'] == 0
     assert stats['completion_percent'] == 0
-
-
-def test_init_db_pragmas_failure_is_handled(monkeypatch, tmp_path, caplog):
-    import llm_memedescriber.db as dbmod
-    caplog.set_level('DEBUG')
-
-    real_create = dbmod.create_engine
-
-    def fake_create_engine(url, **kwargs):
-        eng = real_create(url, **kwargs)
-        original_connect = eng.connect
-        state = {'first': True}
-        def bad_connect():
-            if state['first']:
-                state['first'] = False
-                class Ctx:
-                    def __enter__(self):
-                        raise RuntimeError('connect fail')
-                    def __exit__(self, exc_type, exc, tb):
-                        return False
-                return Ctx()
-            return original_connect()
-        eng.connect = bad_connect
-        return eng
-
-    monkeypatch.setattr(dbmod, 'create_engine', fake_create_engine)
-
-    engine = dbmod.init_db(f"sqlite:///{tmp_path/'x.db'}")
-    assert engine is not None
-    assert any('Unable to set SQLite pragmas' in r.message for r in caplog.records)
-
-
-def test_init_db_handles_os_path_exists_exception(monkeypatch, tmp_path):
-    import llm_memedescriber.db as dbmod
-    db_file = tmp_path / 'sub' / 'test2.db'
-    dirpath = str(db_file.parent)
-    os.makedirs(dirpath, exist_ok=True)
-
-    orig_exists = os.path.exists
-    def bad_exists(p):
-        if os.path.normpath(str(p)) == os.path.normpath(dirpath):
-            raise RuntimeError('boom')
-        return orig_exists(p)
-
-    monkeypatch.setattr(os.path, 'exists', bad_exists)
-
-    eng = dbmod.init_db(f"sqlite:///{db_file}")
-    assert eng is not None
-    eng.dispose()

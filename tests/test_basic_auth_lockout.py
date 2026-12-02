@@ -1,7 +1,6 @@
 import pytest
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from llm_memedescriber.auth import (BASIC_AUTH_MAX_ATTEMPTS, get_password_hasher,
                                     verify_basic_auth_user)
@@ -9,9 +8,8 @@ from llm_memedescriber.models import BasicAuthUser
 
 
 @pytest.fixture
-def engine():
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
-    SQLModel.metadata.create_all(engine)
+def engine(make_engine):
+    engine = make_engine()
     with Session(engine) as s:
         s.add(BasicAuthUser(username="alice", password_hash=get_password_hasher().hash("right")))
         s.commit()

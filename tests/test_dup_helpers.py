@@ -10,14 +10,14 @@ from llm_memedescriber.dup_helpers import (
 from llm_memedescriber.models import MemeDuplicateGroup
 
 
-def test_get_group_members_and_groups_for_filename_empty(in_memory_session):
-    session = in_memory_session
+def test_get_group_members_and_groups_for_filename_empty(db_session):
+    session = db_session
     assert get_group_members(session, 1) == []
     assert get_groups_for_filename(session, "nope.png") == []
 
 
-def test_set_group_links_and_getters(in_memory_session):
-    session = in_memory_session
+def test_set_group_links_and_getters(db_session):
+    session = db_session
     set_group_links(session, 10, ["a.png", "b.png"])
     session.commit()
 
@@ -28,8 +28,8 @@ def test_set_group_links_and_getters(in_memory_session):
     assert 10 in groups
 
 
-def test_clear_group_links_for_filename_removes_only_target(in_memory_session):
-    session = in_memory_session
+def test_clear_group_links_for_filename_removes_only_target(db_session):
+    session = db_session
     set_group_links(session, 1, ["x.png", "y.png"])
     set_group_links(session, 2, ["x.png", "z.png"])
     session.commit()
@@ -43,8 +43,8 @@ def test_clear_group_links_for_filename_removes_only_target(in_memory_session):
     assert set(get_group_members(session, 2)) == {"z.png"}
 
 
-def test_set_group_links_allows_duplicate_entries_and_clear_handles_none(in_memory_session):
-    session = in_memory_session
+def test_set_group_links_allows_duplicate_entries_and_clear_handles_none(db_session):
+    session = db_session
     set_group_links(session, 3, ["dup.png", "dup.png"])
     set_group_links(session, 3, ["dup.png"])
     session.commit()
@@ -57,42 +57,42 @@ def test_set_group_links_allows_duplicate_entries_and_clear_handles_none(in_memo
     assert get_group_members(session, 3) == []
 
 
-def test_get_group_members_raises_on_non_int(in_memory_session):
-    session = in_memory_session
+def test_get_group_members_raises_on_non_int(db_session):
+    session = db_session
     with pytest.raises(TypeError):
         get_group_members(session, "not-an-int")
 
 
-def test_get_groups_for_filename_raises_on_non_str(in_memory_session):
-    session = in_memory_session
+def test_get_groups_for_filename_raises_on_non_str(db_session):
+    session = db_session
     with pytest.raises(TypeError):
         get_groups_for_filename(session, None)
 
 
-def test_set_group_links_raises_on_non_list_or_non_str_members(in_memory_session):
-    session = in_memory_session
+def test_set_group_links_raises_on_non_list_or_non_str_members(db_session):
+    session = db_session
     with pytest.raises(TypeError):
         set_group_links(session, 1, "not-a-list")
     with pytest.raises(TypeError):
         set_group_links(session, 1, ["good.png", 123])
 
 
-def test_clear_group_links_raises_on_non_str_filename(in_memory_session):
-    session = in_memory_session
+def test_clear_group_links_raises_on_non_str_filename(db_session):
+    session = db_session
     with pytest.raises(TypeError):
         clear_group_links_for_filename(session, 123)
 
 
 
-def test_set_group_links_with_empty_list_is_noop(in_memory_session):
-    session = in_memory_session
+def test_set_group_links_with_empty_list_is_noop(db_session):
+    session = db_session
     set_group_links(session, 4, [])
     session.commit()
     assert get_group_members(session, 4) == []
 
 
-def test_get_group_members_and_groups_with_multiple_groups(in_memory_session):
-    session = in_memory_session
+def test_get_group_members_and_groups_with_multiple_groups(db_session):
+    session = db_session
     set_group_links(session, 5, ["m.png", "n.png"])
     set_group_links(session, 6, ["n.png", "o.png"])
     session.commit()
@@ -102,8 +102,8 @@ def test_get_group_members_and_groups_with_multiple_groups(in_memory_session):
     assert set(get_groups_for_filename(session, "n.png")) == {5, 6}
 
 
-def test_set_group_links_inserts_duplicate_rows(in_memory_session):
-    session = in_memory_session
+def test_set_group_links_inserts_duplicate_rows(db_session):
+    session = db_session
     set_group_links(session, 7, ["dup.png", "dup.png"])
     set_group_links(session, 7, ["dup.png"])
     session.commit()
@@ -112,8 +112,8 @@ def test_set_group_links_inserts_duplicate_rows(in_memory_session):
     assert sum(1 for r in rows if r.filename == "dup.png") >= 2
 
 
-def test_clear_group_links_noop_when_missing(in_memory_session):
-    session = in_memory_session
+def test_clear_group_links_noop_when_missing(db_session):
+    session = db_session
     clear_group_links_for_filename(session, "missing.png")
     session.commit()
     assert get_groups_for_filename(session, "missing.png") == []

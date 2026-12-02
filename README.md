@@ -15,6 +15,7 @@ Start the service using Docker:
 ```sh
 docker run --rm -p 8443:8443 \
   -e GOOGLE_GENAI_API_KEY="YOUR_API_KEY" \
+  -e DATABASE_URL="postgresql://memes:password@your-postgres:5432/memes" \
   -e WEBDAV_URL="https://example.com/remote.php/dav/files/user" \
   -e WEBDAV_USERNAME="username" \
   -e WEBDAV_PASSWORD="password" \
@@ -41,7 +42,7 @@ By default the web preview is available at **https://localhost:8443/**
 - App stats: GET /api/stats
 
 ## Behavior & notes 💡
-- **Database-first approach**: All meme metadata (descriptions, OCR, perceptual hashes) is stored in a local SQLite database.
+- **Database-first approach**: All meme metadata (descriptions, OCR, perceptual hashes), users and tokens are stored in PostgreSQL.
 - **Automatic sync**: On startup and at regular intervals, the service scans WebDAV for new/removed images and updates the database.
 - **Previews cached**: Image and video thumbnails are cached locally for fast access; first video frame is extracted for videos.
 - **Full-text search**: Uses Whoosh indexing for fast searches across filename, description, keywords, and OCR text.
@@ -53,6 +54,7 @@ Main runtime options are provided as environment variables:
 
 **Required:**
 - `GOOGLE_GENAI_API_KEY` — API key for the generative model
+- `DATABASE_URL` — PostgreSQL URL, e.g. `postgresql://memes:password@postgres:5432/memes` (also readable from the Docker secret `database_url`)
 - `WEBDAV_URL`, `WEBDAV_USERNAME`, `WEBDAV_PASSWORD`, `WEBDAV_PATH` — remote storage details
 
 **Optional (with defaults):**

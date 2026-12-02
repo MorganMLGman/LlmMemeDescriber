@@ -15,6 +15,18 @@ jobs:
   test:
     name: Test on Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     strategy:
       matrix:
         python-version:
@@ -37,6 +49,8 @@ jobs:
 
       - name: Run tests (pytest)
         run: uv run --locked pytest -q --junitxml=pytest-report.xml --html=pytest-report.html --self-contained-html
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:test@127.0.0.1:5432/postgres
 
       - name: Upload pytest junit report
         if: always()

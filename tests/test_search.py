@@ -6,7 +6,7 @@ import pytest
 
 from llm_memedescriber import search
 from llm_memedescriber.models import Meme
-from tests._helpers import create_in_memory_session
+from contextlib import nullcontext
 
 
 @pytest.fixture(autouse=True)
@@ -54,7 +54,7 @@ def test_init_index_creates_and_reopens(tmp_path, monkeypatch):
 
 
 
-def test_rebuild_index_indexes_memes(tmp_path):
+def test_rebuild_index_indexes_memes(tmp_path, db_session):
     idx = tmp_path / 'whooshidx'
     if idx.exists():
         shutil.rmtree(idx)
@@ -66,8 +66,7 @@ def test_rebuild_index_indexes_memes(tmp_path):
     import llm_memedescriber.search as s_mod
     s_mod.INDEX_DIR = str(idx)
 
-    # use create_in_memory_session helper to ensure cleanup
-    with create_in_memory_session() as sess:
+    with nullcontext(db_session) as sess:
         for m in memes:
             sess.add(m)
         sess.commit()
@@ -78,13 +77,13 @@ def test_rebuild_index_indexes_memes(tmp_path):
     assert any('findme' in (m['description'] or '') or m['filename'] == 'f1.png' for m in res)
 
 
-def test_rebuild_index_handles_rmtree_failure(tmp_path, monkeypatch):
+def test_rebuild_index_handles_rmtree_failure(tmp_path, monkeypatch, db_session):
     idx = tmp_path / 'whooshidx'
     os.makedirs(idx, exist_ok=True)
 
     monkeypatch.setattr(shutil, 'rmtree', lambda p: (_ for _ in ()).throw(RuntimeError('boom')))
 
-    with create_in_memory_session() as sess:
+    with nullcontext(db_session) as sess:
         # no memes to add
         eng = sess.get_bind()
         search.rebuild_index(eng)
@@ -103,7 +102,7 @@ def test_search_memes_no_index_returns_empty(tmp_path, monkeypatch):
     assert search.search_memes('querytext') == []
 
 
-def test_search_memes_parse_error_fallback(tmp_path, monkeypatch):
+def test_search_memes_parse_error_fallback(tmp_path, monkeypatch, db_session):
     idx = tmp_path / 'whooshidx'
     monkeypatch.setattr(search, 'INDEX_DIR', str(idx))
 
@@ -111,7 +110,7 @@ def test_search_memes_parse_error_fallback(tmp_path, monkeypatch):
     import llm_memedescriber.search as s_mod
     s_mod.INDEX_DIR = str(idx)
 
-    with create_in_memory_session() as sess:
+    with nullcontext(db_session) as sess:
         for m in memes:
             sess.add(m)
         sess.commit()
@@ -186,12 +185,12 @@ def _fake_fs(called):
     return FakeFS
 
 
-def test_rebuild_index_writer_cancel_on_exception(monkeypatch, caplog):
+def test_rebuild_index_writer_cancel_on_exception(monkeypatch, caplog, db_session):
     caplog.set_level('ERROR')
     called = {'fail': True}
     monkeypatch.setattr(search, 'FileStorage', _fake_fs(called))
 
-    with create_in_memory_session() as sess:
+    with nullcontext(db_session) as sess:
         sess.add(Meme(filename='a.png', description='x', status='filled'))
         sess.commit()
         with pytest.raises(RuntimeError):

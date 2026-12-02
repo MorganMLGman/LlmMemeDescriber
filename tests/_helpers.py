@@ -1,54 +1,153 @@
 """Shared test helpers for image and DB utilities used across tests."""
-from contextlib import contextmanager
+import os
+import subprocess
+import time
+import uuid
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+import psycopg
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy.pool import StaticPool
-from sqlmodel import SQLModel, create_engine, Session
+from sqlalchemy.engine import make_url
+from sqlmodel import Session
 from cryptography import x509
 from cryptography.x509.oid import NameOID
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.backends import default_backend
 
+from llm_memedescriber.db import create_db_engine, run_migrations
+
 
 DATA_DIR = Path(__file__).parent / "data"
+PG_IMAGE = "postgres:17-alpine"
 
 
-@contextmanager
-def create_in_memory_session():
-    engine = create_engine("sqlite:///:memory:", echo=False)
-    SQLModel.metadata.create_all(engine)
+def _libpq_url(url, database: str) -> str:
+    """`url` (any SQLAlchemy URL) pointing at `database`, in the plain `postgresql://` form psycopg connects with."""
+    return url.set(drivername="postgresql", database=database).render_as_string(hide_password=False)
+
+
+def _sqlalchemy_url(url, database: str) -> str:
+    return url.set(drivername="postgresql+psycopg", database=database).render_as_string(hide_password=False)
+
+
+def _start_container() -> tuple[str, str]:
+    """Start a throwaway Postgres; returns (container id, server URL). The caller must remove the container."""
+    container = subprocess.run(
+        ["docker", "run", "-d", "--rm", "-e", "POSTGRES_PASSWORD=test", "-p", "127.0.0.1::5432",
+         "--tmpfs", "/var/lib/postgresql/data", PG_IMAGE,
+         "postgres", "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off"],
+        check=True, capture_output=True, text=True).stdout.strip()
     try:
-        with Session(engine) as session:
-            yield session
+        mapping = subprocess.run(["docker", "port", container, "5432/tcp"], check=True,
+                                 capture_output=True, text=True).stdout.splitlines()[0]
+    except (subprocess.CalledProcessError, IndexError):
+        subprocess.run(["docker", "rm", "-f", container], capture_output=True)
+        raise
+    return container, f"postgresql://postgres:test@127.0.0.1:{mapping.rsplit(':', 1)[1]}/postgres"
+
+
+@pytest.fixture(scope="session")
+def pg_server():
+    """Server URL (an SQLAlchemy URL object) the tests may create databases on.
+
+    TEST_DATABASE_URL (CI service container) wins; otherwise a throwaway docker container is started for the run.
+    Each run migrates its own template database, so concurrent runs against one server do not collide.
+    """
+    container = None
+    configured = os.environ.get("TEST_DATABASE_URL")
+    if configured:
+        url = make_url(configured)
+    else:
+        try:
+            container, started = _start_container()
+        except (OSError, subprocess.CalledProcessError, IndexError) as exc:
+            pytest.fail("No Postgres for the tests: set TEST_DATABASE_URL or make docker available "
+                        f"({exc}: {getattr(exc, 'stderr', '')})", pytrace=False)
+        url = make_url(started)
+
+    template = f"memes_template_{uuid.uuid4().hex[:8]}"
+    try:
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                psycopg.connect(_libpq_url(url, url.database or "postgres"), connect_timeout=2).close()
+                break
+            except psycopg.OperationalError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.3)
+
+        # One database with the migrated schema; every test gets a cheap copy of it.
+        with psycopg.connect(_libpq_url(url, url.database or "postgres"), autocommit=True) as admin:
+            admin.execute(f"CREATE DATABASE {template}")
+        run_migrations(_sqlalchemy_url(url, template))
+        yield SimpleNamespace(url=url, template=template)
     finally:
         try:
-            engine.dispose()
-        except Exception:
+            with psycopg.connect(_libpq_url(url, url.database or "postgres"), autocommit=True) as admin:
+                admin.execute(f"DROP DATABASE IF EXISTS {template} WITH (FORCE)")
+        except psycopg.Error:
             pass
+        if container:
+            subprocess.run(["docker", "rm", "-f", container], capture_output=True)
+
+
+@pytest.fixture
+def make_database(pg_server):
+    """Factory `make_database(migrated=True)` -> SQLAlchemy URL of a fresh database, dropped after the test.
+
+    migrated=False gives an empty database (for migration tests).
+    """
+    created = []
+    admin_url = _libpq_url(pg_server.url, pg_server.url.database or "postgres")
+
+    def make(migrated: bool = True) -> str:
+        name = f"t_{uuid.uuid4().hex[:12]}"
+        with psycopg.connect(admin_url, autocommit=True) as admin:
+            admin.execute(f"CREATE DATABASE {name}" + (f" TEMPLATE {pg_server.template}" if migrated else ""))
+        created.append(name)
+        return _sqlalchemy_url(pg_server.url, name)
+
+    yield make
+    with psycopg.connect(admin_url, autocommit=True) as admin:
+        for name in created:
+            admin.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+
+
+@pytest.fixture
+def make_engine(make_database):
+    """Factory `make_engine()` -> an engine on a fresh migrated database; all engines are disposed after the test."""
+    engines = []
+
+    def make():
+        engine = create_db_engine(make_database())
+        engines.append(engine)
+        return engine
+
+    yield make
+    for engine in engines:
+        engine.dispose()
+
+
+@pytest.fixture
+def db_engine(make_engine):
+    return make_engine()
+
+
+@pytest.fixture
+def db_session(db_engine):
+    """A session on a fresh migrated Postgres database."""
+    with Session(db_engine) as session:
+        yield session
 
 
 def load_test_image_bytes(name: str) -> bytes:
     path = DATA_DIR / name
     with open(path, "rb") as f:
         return f.read()
-
-
-@pytest.fixture
-def in_memory_session():
-    """Provide a SQLModel session backed by a fresh in-memory sqlite DB."""
-    engine = create_engine("sqlite:///:memory:", echo=False)
-    SQLModel.metadata.create_all(engine)
-    try:
-        with Session(engine) as session:
-            yield session
-    finally:
-        try:
-            engine.dispose()
-        except Exception:
-            pass
 
 
 @pytest.fixture
@@ -436,8 +535,8 @@ def create_test_cert(
 
 
 @pytest.fixture
-def app_client(monkeypatch):
-    """Factory `app_client(**env)` -> TestClient for the real app (no lifespan) on a fresh in-memory DB.
+def app_client(monkeypatch, make_engine):
+    """Factory `app_client(**env)` -> TestClient for the real app (no lifespan) on a fresh Postgres database.
 
     Env defaults to public mode; the settings and auth singletons are reset so `env` takes effect.
     """
@@ -449,9 +548,7 @@ def app_client(monkeypatch):
         monkeypatch.setattr(config, "_settings_cache", None)
         from llm_memedescriber.app import app
 
-        engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
-        SQLModel.metadata.create_all(engine)
-        app.state.engine = engine
+        app.state.engine = make_engine()
         app.state.limiter.reset()  # the rate limiter is process-global; keep tests independent
         return TestClient(app, base_url="https://testserver")
     return make

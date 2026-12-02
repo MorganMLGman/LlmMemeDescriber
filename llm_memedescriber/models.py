@@ -1,7 +1,11 @@
 import datetime
 from typing import Optional
 
+from sqlalchemy import DateTime
 from sqlmodel import Field, SQLModel
+
+# Every timestamp is stored as timestamptz and comes back timezone-aware (UTC); naive datetimes never reach the app.
+UTC_TIMESTAMP = DateTime(timezone=True)
 
 class Meme(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
@@ -14,9 +18,9 @@ class Meme(SQLModel, table=True):
     status: str = Field(default="pending", index=True)
     attempts: int = Field(default=0)
     last_error: Optional[str] = None
-    last_attempt_at: Optional[datetime.datetime] = None
-    created_at: datetime.datetime = Field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc), index=True)
-    updated_at: datetime.datetime = Field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc))
+    last_attempt_at: Optional[datetime.datetime] = Field(default=None, sa_type=UTC_TIMESTAMP)
+    created_at: datetime.datetime = Field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc), index=True, sa_type=UTC_TIMESTAMP)
+    updated_at: datetime.datetime = Field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc), sa_type=UTC_TIMESTAMP)
     
     phash: Optional[str] = Field(default=None, index=True)
     
@@ -50,13 +54,13 @@ class Duplicate(SQLModel, table=True):
     filename_a: str = Field(index=True)
     filename_b: str = Field(index=True)
     is_false_positive: bool = Field(default=False, index=True)
-    created_at: datetime.datetime = Field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc))
+    created_at: datetime.datetime = Field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc), sa_type=UTC_TIMESTAMP)
 
 
 class DuplicateGroup(SQLModel, table=True):
     """Represents a detected group of visually similar memes."""
     id: Optional[int] = Field(default=None, primary_key=True)
-    created_at: datetime.datetime = Field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc))
+    created_at: datetime.datetime = Field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc), sa_type=UTC_TIMESTAMP)
 
 
 class MemeDuplicateGroup(SQLModel, table=True):
@@ -68,7 +72,7 @@ class MemeDuplicateGroup(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     group_id: int = Field(index=True)
     filename: str = Field(index=True)
-    created_at: datetime.datetime = Field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc))
+    created_at: datetime.datetime = Field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc), sa_type=UTC_TIMESTAMP)
 
 
 class UserToken(SQLModel, table=True):
@@ -78,9 +82,9 @@ class UserToken(SQLModel, table=True):
     name: str
     token_hash: str
     token_jti: Optional[str] = Field(default=None, index=True)  # JWT id: lets a request find its row without hashing; NULL on tokens issued before it existed
-    created_at: datetime.datetime = Field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc), index=True)
-    last_used_at: Optional[datetime.datetime] = None
-    expires_at: Optional[datetime.datetime] = None
+    created_at: datetime.datetime = Field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc), index=True, sa_type=UTC_TIMESTAMP)
+    last_used_at: Optional[datetime.datetime] = Field(default=None, sa_type=UTC_TIMESTAMP)
+    expires_at: Optional[datetime.datetime] = Field(default=None, sa_type=UTC_TIMESTAMP)
     revoked: bool = Field(default=False, index=True)
 
 
@@ -90,10 +94,10 @@ class BasicAuthUser(SQLModel, table=True):
     username: str = Field(index=True, unique=True)
     password_hash: str
     enabled: bool = Field(default=True, index=True)
-    created_at: datetime.datetime = Field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc))
-    last_used_at: Optional[datetime.datetime] = None
+    created_at: datetime.datetime = Field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc), sa_type=UTC_TIMESTAMP)
+    last_used_at: Optional[datetime.datetime] = Field(default=None, sa_type=UTC_TIMESTAMP)
     failed_attempts: int = Field(default=0)
-    locked_until: Optional[datetime.datetime] = None
+    locked_until: Optional[datetime.datetime] = Field(default=None, sa_type=UTC_TIMESTAMP)
 
 
 class FileShareToken(SQLModel, table=True):
@@ -103,8 +107,8 @@ class FileShareToken(SQLModel, table=True):
     token_hash: str
     token_digest: Optional[str] = Field(default=None, index=True)  # SHA-256 of the (256-bit random) token: lookup key; NULL on links issued before it existed
     created_by: str = Field(index=True)
-    created_at: datetime.datetime = Field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc))
-    expires_at: datetime.datetime = Field(index=True)
+    created_at: datetime.datetime = Field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc), sa_type=UTC_TIMESTAMP)
+    expires_at: datetime.datetime = Field(index=True, sa_type=UTC_TIMESTAMP)
     used_count: int = Field(default=0)
 
 
@@ -153,7 +157,7 @@ class AuditLog(SQLModel, table=True):
     resource: Optional[str] = Field(default=None, index=True)  # e.g., filename, group_id, etc. (optional for actions without specific resource)
     resource_type: str = Field(default="meme")  # Type of resource (meme, group, token, etc.)
     details: Optional[str] = None  # Additional context (JSON string)
-    timestamp: datetime.datetime = Field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc), index=True)
+    timestamp: datetime.datetime = Field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc), index=True, sa_type=UTC_TIMESTAMP)
     ip_address: Optional[str] = None  # IP address of the request
     status: str = Field(default="success")  # "success", "failure", etc.
 

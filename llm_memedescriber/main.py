@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional, Tuple
 
 from google.genai import types
+from sqlalchemy.exc import OperationalError
 from sqlmodel import select
 
 from .config import configure_logging, load_settings
@@ -147,7 +148,7 @@ class App:
 
 
     def _db_operation_with_retry(self, operation, max_retries: int = MAX_DB_RETRY_ATTEMPTS, initial_backoff: float = INITIAL_DB_BACKOFF) -> bool:
-        """Execute a DB operation with exponential backoff retry for SQLite locked errors.
+        """Execute a DB operation, retrying transient errors (lost connection, deadlock, serialization failure) with exponential backoff.
         
         operation: callable that performs DB operation, should raise Exception on failure
         max_retries: maximum number of retry attempts (including initial)
@@ -160,18 +161,15 @@ class App:
             try:
                 operation()
                 return True
-            except Exception as exc:
+            except OperationalError as exc:
                 last_exc = exc
-                
-                exc_str = str(exc).lower()
-                if 'locked' in exc_str or 'database is locked' in exc_str:
-                    if attempt < max_retries - 1:
-                        backoff = initial_backoff * (2 ** attempt)
-                        logger.debug("DB locked on attempt %d; retrying after %.2fs", attempt + 1, backoff)
-                        time.sleep(backoff)
-                        continue
-                
-                logger.exception("DB operation failed (non-locked error): %s", exc)
+                if attempt < max_retries - 1:
+                    backoff = initial_backoff * (2 ** attempt)
+                    logger.debug("Transient DB error on attempt %d; retrying after %.2fs: %s", attempt + 1, backoff, exc)
+                    time.sleep(backoff)
+                    continue
+            except Exception as exc:
+                logger.exception("DB operation failed (non-transient error): %s", exc)
                 return False
         
         logger.exception("DB operation failed after %d attempts: %s", max_retries, last_exc)

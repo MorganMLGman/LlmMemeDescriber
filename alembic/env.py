@@ -8,6 +8,8 @@ from alembic import context
 # Import SQLModel metadata
 from sqlmodel import SQLModel
 
+from llm_memedescriber.db import postgres_url
+
 # Import all models so they're registered with SQLModel.metadata
 from llm_memedescriber.models import (
     Meme,
@@ -43,13 +45,12 @@ target_metadata = SQLModel.metadata
 
 
 def get_url():
-    """Database URL: the one set on the Alembic config by the caller, else DATABASE_URL, else the standard path."""
+    """Database URL: the one set on the Alembic config by the caller, else DATABASE_URL; fails when neither is set."""
     import os
     database_url = config.get_main_option("sqlalchemy.url") or os.environ.get("DATABASE_URL")
     if not database_url:
-        # Default to the standard location
-        database_url = "sqlite:////data/memes.db"
-    return database_url
+        raise RuntimeError("DATABASE_URL is not set")
+    return postgres_url(database_url)
 
 
 def run_migrations_offline() -> None:
@@ -85,14 +86,10 @@ def run_migrations_online() -> None:
     """
     configuration = config.get_section(config.config_ini_section)
     configuration["sqlalchemy.url"] = get_url()
-    # Same busy timeout as the application's own engine (llm_memedescriber.db.init_db).
-    connect_args = {"timeout": 30} if configuration["sqlalchemy.url"].startswith("sqlite") else {}
-
     connectable = engine_from_config(
         configuration,
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
-        connect_args=connect_args,
     )
 
     with connectable.connect() as connection:

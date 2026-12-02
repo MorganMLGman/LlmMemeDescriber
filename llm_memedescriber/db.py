@@ -1,14 +1,16 @@
 import os
 from typing import Optional
 
-from sqlmodel import SQLModel, Session, create_engine, select
-from sqlalchemy import text, func
+from sqlmodel import Session, create_engine, select
+from sqlalchemy import func
 from alembic.config import Config
 from alembic import command
 import logging
 
 logger = logging.getLogger(__name__)
 
+from .config import load_settings
+from .constants import DB_POOL_OVERFLOW, DB_POOL_SIZE
 from .models import Meme
 
 
@@ -17,7 +19,7 @@ def run_migrations(database_url: str):
     package_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     alembic_cfg = Config(os.path.join(package_dir, "alembic.ini"))
     alembic_cfg.set_main_option("script_location", os.path.join(package_dir, "alembic"))
-    alembic_cfg.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))  # ConfigParser interpolation
+    alembic_cfg.set_main_option("sqlalchemy.url", postgres_url(database_url).replace("%", "%%"))  # ConfigParser interpolation
 
     logger.info("Running Alembic migrations to HEAD...")
     try:
@@ -28,43 +30,41 @@ def run_migrations(database_url: str):
     logger.info("Database migrations completed successfully")
 
 
-def init_db(database_url: str = "sqlite:////data/memes.db"):
-    """Create and return SQLAlchemy engine. Creates all tables on startup."""
-    try:
-        if database_url.startswith("sqlite:///"):
-            file_path = database_url[len("sqlite:///"):]
-            dirpath = os.path.dirname(file_path)
-            if dirpath and not os.path.exists(dirpath):
-                os.makedirs(dirpath, exist_ok=True)
-    except Exception:
-        pass
+def postgres_url(database_url: str) -> str:
+    """Select the psycopg 3 driver; a bare `postgresql://` would make SQLAlchemy look for psycopg2."""
+    for bare in ("postgresql://", "postgres://"):
+        if database_url.startswith(bare):
+            return "postgresql+psycopg://" + database_url[len(bare):]
+    return database_url
 
-    # Increase timeout for SQLite to handle concurrent access better
-    connect_args = {"check_same_thread": False, "timeout": 30}
-    engine = create_engine(database_url, echo=False, connect_args=connect_args)
-    
-    try:
-        with engine.connect() as conn:
-            conn.execute(text("PRAGMA journal_mode=WAL"))
-            conn.execute(text("PRAGMA synchronous=NORMAL"))
-            conn.execute(text("PRAGMA temp_store=MEMORY"))
-    except Exception as e:
-        logger.debug("Unable to set SQLite pragmas: %s", e)
 
-    # Create all tables (for fresh databases)
-    SQLModel.metadata.create_all(engine)
+def create_db_engine(database_url: str):
+    """Engine for the application.
 
-    # Run Alembic migrations
+    Connections are checked before use (the server can restart or drop idle ones) and every session runs in UTC, so
+    timestamptz values come back as UTC and a naive datetime is read as UTC whatever the server's default is.
+    A handler that holds a connection and calls `audit()` needs a second one (known debt, see AGENTS.md); 20 + 20 covers
+    about twenty such requests at once, not every request thread.
+    """
+    return create_engine(postgres_url(database_url), echo=False, pool_pre_ping=True, pool_recycle=1800,
+                         pool_size=DB_POOL_SIZE, max_overflow=DB_POOL_OVERFLOW,
+                         connect_args={"options": "-c timezone=utc"})
+
+
+def init_db(database_url: Optional[str] = None):
+    """Migrate the database to the latest schema and return an engine for it.
+
+    The URL is `database_url`, else the DATABASE_URL setting. Alembic is the only thing that creates tables.
+    """
+    if database_url is None:
+        configured = load_settings().database_url
+        if configured is None:
+            raise RuntimeError("DATABASE_URL is not configured (e.g. postgresql://user:password@host:5432/memes)")
+        database_url = configured.get_secret_value()
+    database_url = postgres_url(database_url)
+
     run_migrations(database_url)
-
-    # Repair rows written with '' instead of NULL for these datetime columns
-    try:
-        with engine.begin() as conn:
-            conn.execute(text("UPDATE basicauthuser SET last_used_at = NULL WHERE last_used_at = ''"))
-            conn.execute(text("UPDATE basicauthuser SET locked_until = NULL WHERE locked_until = ''"))
-    except Exception as e:
-        logger.warning("Unable to repair empty datetime values in basicauthuser: %s", e)
-
+    engine = create_db_engine(database_url)
     logger.info("Database initialization complete")
     return engine
 

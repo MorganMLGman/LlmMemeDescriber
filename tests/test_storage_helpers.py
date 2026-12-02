@@ -1,11 +1,11 @@
 import asyncio
-import sqlite3
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 import pytest
 
-from sqlmodel import SQLModel, create_engine, select
+from sqlalchemy.exc import OperationalError
+from sqlmodel import select
 
 from llm_memedescriber import storage_helpers
 from llm_memedescriber.models import Meme
@@ -46,37 +46,24 @@ def test_call_storage_missing_method_raises():
         asyncio.run(storage_helpers.call_storage(Empty(), 'download_file', 'f'))
 
 
-@contextmanager
-def make_engine():
-    eng = create_engine("sqlite:///:memory:", echo=False)
-    SQLModel.metadata.create_all(eng)
-    try:
-        yield eng
-    finally:
-        try:
-            eng.dispose()
-        except Exception:
-            pass
-
-
-def test_compute_and_persist_phash_no_db_record(monkeypatch):
+def test_compute_and_persist_phash_no_db_record(monkeypatch, make_engine):
     storage = SyncStorage(b'data')
 
     monkeypatch.setattr(storage_helpers, '_db_readonly_detected', False)
 
     monkeypatch.setattr(storage_helpers, 'calculate_phash', lambda data: 'phash123')
 
-    with make_engine() as eng:
+    with nullcontext(make_engine()) as eng:
         got = asyncio.run(storage_helpers.compute_and_persist_phash('a.png', storage, eng))
         assert got is None
 
 
-def test_compute_and_persist_phash_success_persists(monkeypatch):
+def test_compute_and_persist_phash_success_persists(monkeypatch, make_engine):
     storage = SyncStorage(b'data')
     monkeypatch.setattr(storage_helpers, '_db_readonly_detected', False)
     monkeypatch.setattr(storage_helpers, 'calculate_phash', lambda data: 'phashXYZ')
 
-    with make_engine() as eng:
+    with nullcontext(make_engine()) as eng:
         from sqlmodel import Session
         with Session(eng) as s:
             m = Meme(filename='ok.png')
@@ -92,12 +79,12 @@ def test_compute_and_persist_phash_success_persists(monkeypatch):
             assert m2.phash == 'phashXYZ'
 
 
-def test_compute_and_persist_phash_empty_data(monkeypatch):
+def test_compute_and_persist_phash_empty_data(monkeypatch, make_engine):
     storage = SyncStorage(b'')
     monkeypatch.setattr(storage_helpers, '_db_readonly_detected', False)
     monkeypatch.setattr(storage_helpers, 'calculate_phash', lambda data: 'x')
 
-    with make_engine() as eng:
+    with nullcontext(make_engine()) as eng:
         from sqlmodel import Session
         with Session(eng) as s:
             s.add(Meme(filename='e.png'))
@@ -107,7 +94,7 @@ def test_compute_and_persist_phash_empty_data(monkeypatch):
         assert got is None
 
 
-def test_compute_and_persist_phash_video_extract_failure(monkeypatch):
+def test_compute_and_persist_phash_video_extract_failure(monkeypatch, make_engine):
     class VideoStorage:
         VIDEO_EXTENSIONS = ['mp4']
 
@@ -116,7 +103,7 @@ def test_compute_and_persist_phash_video_extract_failure(monkeypatch):
 
     monkeypatch.setattr(storage_helpers, '_db_readonly_detected', False)
     s = VideoStorage()
-    with make_engine() as eng:
+    with nullcontext(make_engine()) as eng:
         from sqlmodel import Session
         with Session(eng) as sess:
             sess.add(Meme(filename='v.mp4'))
@@ -144,7 +131,7 @@ def test_compute_and_persist_phash_commit_readonly_sets_flag(monkeypatch):
             pass
 
         def commit(self):
-            raise sqlite3.OperationalError('attempt to write a readonly database')
+            raise OperationalError('INSERT', {}, Exception('cannot execute INSERT in a read-only transaction'))
 
         def close(self):
             pass
@@ -255,12 +242,12 @@ def test_compute_and_persist_phash_updated_at_assignment_error_is_ignored(monkey
     assert got == 'phashU'
 
 
-def test_compute_and_persist_phash_phash_none(monkeypatch):
+def test_compute_and_persist_phash_phash_none(monkeypatch, make_engine):
     storage = SyncStorage(b'data')
     monkeypatch.setattr(storage_helpers, '_db_readonly_detected', False)
     monkeypatch.setattr(storage_helpers, 'calculate_phash', lambda data: None)
 
-    with make_engine() as eng:
+    with nullcontext(make_engine()) as eng:
         from sqlmodel import Session
         with Session(eng) as s:
             s.add(Meme(filename='n.png'))
@@ -270,7 +257,7 @@ def test_compute_and_persist_phash_phash_none(monkeypatch):
         assert got is None
 
 
-def test_compute_and_persist_phash_video_extract_returns_str(monkeypatch):
+def test_compute_and_persist_phash_video_extract_returns_str(monkeypatch, make_engine):
     class VideoStorage2:
         VIDEO_EXTENSIONS = ['mp4']
 
@@ -280,7 +267,7 @@ def test_compute_and_persist_phash_video_extract_returns_str(monkeypatch):
     monkeypatch.setattr(storage_helpers, '_db_readonly_detected', False)
     monkeypatch.setattr(storage_helpers, 'calculate_phash', lambda data: 'phashS')
 
-    with make_engine() as eng:
+    with nullcontext(make_engine()) as eng:
         from sqlmodel import Session
         with Session(eng) as s:
             s.add(Meme(filename='vs.mp4'))
@@ -290,7 +277,7 @@ def test_compute_and_persist_phash_video_extract_returns_str(monkeypatch):
         assert got == 'phashS'
 
 
-def test_compute_and_persist_phash_calculate_phash_raises(monkeypatch):
+def test_compute_and_persist_phash_calculate_phash_raises(monkeypatch, make_engine):
     storage = SyncStorage(b'data')
     monkeypatch.setattr(storage_helpers, '_db_readonly_detected', False)
 
@@ -298,7 +285,7 @@ def test_compute_and_persist_phash_calculate_phash_raises(monkeypatch):
         raise RuntimeError("boom")
     monkeypatch.setattr(storage_helpers, 'calculate_phash', bad_phash)
 
-    with make_engine() as eng:
+    with nullcontext(make_engine()) as eng:
         from sqlmodel import Session
         with Session(eng) as s:
             s.add(Meme(filename='err.png'))

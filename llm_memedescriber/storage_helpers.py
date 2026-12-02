@@ -1,7 +1,6 @@
 import asyncio
 import datetime
 import logging
-import sqlite3
 import time
 from typing import Any, Optional
 
@@ -88,7 +87,7 @@ async def compute_and_persist_phash(filename: str, storage: Any, engine: Any, ti
                 raise last_exc
         except Exception as e:
             msg = str(e).lower()
-            if isinstance(e, sqlite3.OperationalError) or 'readonly' in msg:
+            if 'read-only' in msg or 'readonly' in msg:
                 _db_readonly_detected = True
                 logger.error("Database appears to be in read-only mode; cannot persist phash for %s. ", filename)
             else:
