@@ -7,6 +7,7 @@ from typing import List, Dict, Optional, Set, FrozenSet
 
 import imagehash
 from PIL import Image
+from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session, select
 
 from .constants import DUPLICATE_THRESHOLD
@@ -75,7 +76,7 @@ def hamming_distance(hash1: str, hash2: str) -> int:
         h1 = imagehash.hex_to_hash(hash1)
         h2 = imagehash.hex_to_hash(hash2)
         return h1 - h2
-    except Exception as e:
+    except (ValueError, TypeError) as e:
         logger.debug(f"Failed to calculate hamming distance for {hash1} and {hash2}: {e}")
         return 999
 
@@ -93,7 +94,7 @@ def find_duplicate_groups(session: Session) -> List[List[Meme]]:
         for d in dup_rows:
             if d.filename_a and d.filename_b:
                 exceptions.add(frozenset({d.filename_a, d.filename_b}))
-    except Exception:
+    except SQLAlchemyError:
         logger.debug("Failed to load Duplicate exceptions table")
     
     logger.debug(f"find_duplicate_groups: Loaded {len(memes)} memes with phash")
@@ -153,7 +154,7 @@ def rebuild_duplicate_groups(session: Session) -> List[List[Meme]]:
         for group in session.exec(select(DuplicateGroup)).all():
             session.delete(group)
         session.commit()
-    except Exception:
+    except SQLAlchemyError:
         session.rollback()
         logger.debug("No previous duplicate groups to clear or failed to clear")
 
@@ -176,16 +177,13 @@ def mark_false_positive(session: Session, filename: str) -> bool:
         return False
 
     meme.is_false_positive = True
-    try:
-        meme.updated_at = datetime.datetime.now(datetime.timezone.utc)
-    except Exception:
-        pass
+    meme.updated_at = datetime.datetime.now(datetime.timezone.utc)
     session.add(meme)
     try:
         links = session.exec(select(MemeDuplicateGroup).where(MemeDuplicateGroup.filename == filename)).all()
         for l in links:
             session.delete(l)
-    except Exception:
+    except SQLAlchemyError:
         logger.debug("Failed to remove meme-group links for false-positive marking")
 
     session.commit()
@@ -313,7 +311,7 @@ def merge_duplicates(
             links = session.exec(select(MemeDuplicateGroup).where(MemeDuplicateGroup.filename.in_(duplicate_filenames))).all()
             for l in links:
                 session.delete(l)
-        except Exception:
+        except SQLAlchemyError:
             logger.debug("Failed to remove meme-group links for duplicates")
 
         # Delete duplicate Meme records and files
@@ -322,12 +320,12 @@ def merge_duplicates(
             try:
                 storage.delete_file(dup.filename)
                 logger.info("Deleted file %s from storage", dup.filename)
-            except Exception as e:
+            except OSError as e:  # the storage layer wraps every WebDAV failure in IOError
                 logger.warning("Failed to delete %s from storage: %s", dup.filename, e)
 
             try:
                 session.delete(dup)
-            except Exception:
+            except SQLAlchemyError:
                 logger.exception("Failed to delete meme record %s", dup.filename)
 
         session.commit()
@@ -342,16 +340,10 @@ def merge_duplicates(
                 if len(remaining) <= 1:
                     # delete remaining links and the group
                     for r in remaining:
-                        try:
-                            session.delete(r)
-                        except Exception:
-                            pass
-                    try:
-                        session.delete(g)
-                    except Exception:
-                        pass
+                        session.delete(r)
+                    session.delete(g)
             session.commit()
-        except Exception:
+        except SQLAlchemyError:
             logger.debug("Failed to cleanup duplicate groups after merge")
         logger.info("Merged %d duplicates into %s", len(duplicates), primary_filename)
         return True

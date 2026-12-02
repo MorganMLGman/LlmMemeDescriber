@@ -68,7 +68,7 @@ def test_generate_preview_cache_write_failure_logged(tmp_path, caplog):
 
     # Make os.makedirs raise to simulate failure writing cache
     def bad_makedirs(path, exist_ok=False):
-        raise RuntimeError('cannot create dir')
+        raise OSError('cannot create dir')
 
     import llm_memedescriber.preview_helpers as ph
     caplog.set_level('DEBUG', logger=ph.__name__)
@@ -136,7 +136,7 @@ def test_unreadable_cache_falls_back_to_storage(tmp_path, monkeypatch):
 
     def fake_open(path, mode='r', *args, **kwargs):
         if path == cache_path and 'r' in mode:
-            raise RuntimeError('cannot read cache')
+            raise OSError('cannot read cache')
         return real_open(path, mode, *args, **kwargs)
 
     monkeypatch.setattr(_builtins, 'open', fake_open)
@@ -348,7 +348,7 @@ def test_async_cache_write_failure_logged(tmp_path, monkeypatch, caplog):
 
     def fake_open(path, mode='r', *args, **kwargs):
         if path == cache_path and 'w' in mode:
-            raise RuntimeError('open failed')
+            raise OSError('open failed')
         return real_open(path, mode, *args, **kwargs)
 
     monkeypatch.setattr(_builtins, 'open', fake_open)

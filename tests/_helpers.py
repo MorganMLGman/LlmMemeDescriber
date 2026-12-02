@@ -119,7 +119,7 @@ class FakeDeleteStorage:
 
     def delete_file(self, name):
         if name in self.fail_on:
-            raise RuntimeError("storage failure")
+            raise IOError("storage failure")  # what WebDavStorage raises for every failure
         self.deleted.append(name)
 
 class FakeStorage:

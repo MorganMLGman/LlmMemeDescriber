@@ -21,7 +21,7 @@ def argon_calls(monkeypatch):
             calls.append(hash)
             return super().verify(hash, password)
 
-    monkeypatch.setattr(auth, "PasswordHasher", Counting)
+    monkeypatch.setattr(auth.tokens, "PasswordHasher", Counting)
     return calls
 
 

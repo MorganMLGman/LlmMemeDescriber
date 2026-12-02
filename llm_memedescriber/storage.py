@@ -180,8 +180,8 @@ class WebDavStorage:
                 try:
                     subresults = self.list_files(full_path, recursive=recursive)
                     results.extend(subresults)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Could not list %s, its files are missing from this listing: %s", full_path, exc)
 
         return results
 
@@ -326,14 +326,11 @@ class WebDavStorage:
                 return frame_data
 
             finally:
-                try:
-                    os.unlink(tmp_video_path)
-                except Exception:
-                    pass
-                try:
-                    os.unlink(tmp_frame_path)
-                except Exception:
-                    pass
+                for leftover in (tmp_video_path, tmp_frame_path):
+                    try:
+                        os.unlink(leftover)
+                    except OSError:
+                        pass
 
         except FileNotFoundError:
             raise
@@ -479,7 +476,7 @@ class WebDavStorage:
                 for path in [tmp_mkv_path, tmp_mp4_path]:
                     try:
                         os.unlink(path)
-                    except Exception:
+                    except OSError:
                         pass
 
         except FileNotFoundError:

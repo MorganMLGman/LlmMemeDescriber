@@ -84,3 +84,43 @@ class TestSessionManager:
         assert manager.get_session(session_id_1) is None
         assert manager.get_session(session_id_2) is not None
 
+
+
+class TestRedisSessionManagerErrors:
+    """The Redis manager reports expected failures as False/None; only those, not arbitrary bugs."""
+
+    @staticmethod
+    def manager(client):
+        m = RedisSessionManager.__new__(RedisSessionManager)  # skip the real connection
+        m.expiry_seconds = 60
+        m.redis_client = client
+        return m
+
+    def test_unserializable_payload_is_reported_not_raised(self):
+        m = self.manager(Mock())
+        assert m.cache_stats({"updated_at": datetime.now(timezone.utc)}) is False
+        assert m.store_pkce_state("s", {"verifier": object()}) is False
+
+    def test_redis_failure_is_reported_not_raised(self):
+        from redis.exceptions import ConnectionError as RedisConnectionError
+        client = Mock()
+        client.get.side_effect = RedisConnectionError("down")
+        client.delete.side_effect = RedisConnectionError("down")
+        m = self.manager(client)
+        assert m.get_session("x") is None
+        assert m.revoke_session("x") is False
+        assert m.verify_oauth_state("x") is False
+
+    def test_corrupt_json_payload_is_reported_not_raised(self):
+        client = Mock()
+        client.get.return_value = "{not json"
+        m = self.manager(client)
+        assert m.get_session("x") is None
+        assert m.get_cached_stats() is None
+        assert m.get_pkce_state("x") is None
+
+    def test_unexpected_bug_is_not_swallowed_by_a_method_without_json(self):
+        client = Mock()
+        client.delete.side_effect = ValueError("programming error")
+        with pytest.raises(ValueError):
+            self.manager(client).revoke_session("x")

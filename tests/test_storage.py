@@ -358,7 +358,7 @@ def test_extract_video_frame_unlink_exceptions_are_swallowed(monkeypatch):
     import os
     orig_unlink = os.unlink
     def bad_unlink(path):
-        raise Exception('unlink fail')
+        raise OSError('unlink fail')
     monkeypatch.setattr(os, 'unlink', bad_unlink)
 
     out = s.extract_video_frame('video.mp4', timestamp=1.0)

@@ -84,6 +84,12 @@ def test_secret_read_unicode_error_fallback(monkeypatch):
     monkeypatch.setattr(os.path, "isfile", lambda p: os.path.normpath(p) == os.path.normpath(secret_path))
 
     class BadReader:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
         def read(self):
             raise UnicodeDecodeError("utf-8", b"", 0, 1, "invalid")
 

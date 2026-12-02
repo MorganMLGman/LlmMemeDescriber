@@ -10,6 +10,7 @@ import logging
 import numbers
 import pytest
 from contextlib import contextmanager
+from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import SQLModel, create_engine, Session, select
 
 from llm_memedescriber.deduplication import (
@@ -360,7 +361,7 @@ def test_mark_false_positive_handles_link_removal_exception(monkeypatch, caplog_
     original_delete = session.delete
     def fake_delete(obj):
         if getattr(obj, 'filename', None) == 'err_me.png':
-            raise RuntimeError("boom during delete")
+            raise SQLAlchemyError("boom during delete")
         return original_delete(obj)
 
     monkeypatch.setattr(session, "delete", fake_delete)

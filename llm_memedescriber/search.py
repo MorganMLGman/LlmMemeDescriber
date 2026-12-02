@@ -42,7 +42,7 @@ def init_index() -> None:
     try:
         storage.open_index()
         logger.info("Opening existing Whoosh index at %s", INDEX_DIR)
-    except:
+    except Exception:
         logger.info("Creating new Whoosh index at %s", INDEX_DIR)
         storage.create_index(schema)
 
@@ -213,7 +213,7 @@ def search_memes(query_text: str, limit: int = 50, offset: int = 0) -> List[dict
         storage = FileStorage(INDEX_DIR)
         try:
             ix = storage.open_index()
-        except:
+        except Exception:
             logger.warning("Search index not found")
             return []
         

@@ -223,8 +223,8 @@ def logout(request: Request, engine: Engine = Depends(get_engine)):
     user_info = None
     try:
         user_info = get_user_from_request(request)
-    except:
-        pass
+    except Exception:
+        logger.debug("Could not identify the user at logout", exc_info=True)
 
     session_id = request.cookies.get('session_id')
     if session_id:

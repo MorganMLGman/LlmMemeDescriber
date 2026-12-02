@@ -76,7 +76,7 @@ class Settings(BaseSettings):
         try:
             parse_interval(str(v))
             return v
-        except Exception as exc:
+        except ValueError as exc:
             raise ValueError(f"Invalid interval: {exc}") from exc
 
     @field_validator("max_generation_attempts")
@@ -203,7 +203,7 @@ class Settings(BaseSettings):
                     if data:
                         secret = data
                         break
-        except Exception:
+        except (OSError, ValueError):  # unreadable or undecodable secret file: fall back to the env value
             secret = None
         if secret:
             logger.debug("Using docker secret for %s", info.field_name)
