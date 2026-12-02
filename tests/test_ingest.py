@@ -32,8 +32,8 @@ def rows(engine):
 
 
 def indexed_ids():
-    # A bare query only searches the description; the file name is a single token such as "cat.png".
-    return {hit["id"] for hit in search.search_memes("filename:*.png", limit=100)}
+    # Every test file is a .png, and the filename analyzer makes "png" a token of its own.
+    return {hit["id"] for hit in search.search_memes("filename:png", limit=100)}
 
 
 # ---- ingest ----

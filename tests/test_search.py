@@ -124,7 +124,7 @@ def test_search_memes_parse_error_fallback(tmp_path, monkeypatch, db_session):
         def parse(self, text):
             raise RuntimeError('parse fail')
 
-    monkeypatch.setattr(search, 'QueryParser', BadParser)
+    monkeypatch.setattr(search, 'MultifieldParser', BadParser)
 
     res = search.search_memes('alpha')
     assert len(res) >= 1
@@ -301,3 +301,27 @@ def test_remove_meme_from_index_handles_writer_exception(monkeypatch, tmp_path, 
     search.remove_meme_from_index(meme_id('anything'))
     # With new try/except implementation, exceptions are caught and logged as warning
     assert any('Failed to remove meme from index' in r.message for r in caplog.records)
+
+
+def test_bare_query_matches_title_description_category_tags_and_image_text(monkeypatch, tmp_path, db_session):
+    monkeypatch.setattr(search, 'INDEX_DIR', str(tmp_path / 'idx'))
+    rows = [
+        make_meme('zebra.png', description='plain', category='cat0', keywords='k0', status='filled'),
+        make_meme('b.png', description='giraffe here', category='cat1', keywords='k1', status='filled'),
+        make_meme('c.png', description='plain', category='wildlife', keywords='k2', status='filled'),
+        make_meme('d.png', description='plain', category='cat3', keywords='tagword,other', status='filled'),
+        make_meme('e.png', description='plain', category='cat4', keywords='k4', text_in_image='caption', status='filled'),
+    ]
+    for row in rows:
+        db_session.add(row)
+    db_session.commit()
+    search.rebuild_index(db_session.get_bind())
+
+    def names(query):
+        return {r['filename'] for r in search.search_memes(query)}
+
+    assert names('zebra') == {'zebra.png'}
+    assert names('giraffe') == {'b.png'}
+    assert names('wildlife') == {'c.png'}
+    assert names('tagword') == {'d.png'}
+    assert names('caption') == {'e.png'}

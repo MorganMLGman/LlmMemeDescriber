@@ -6,8 +6,9 @@ import logging
 import threading
 from typing import List, NamedTuple
 from whoosh.filedb.filestore import FileStorage
+from whoosh.analysis import LowercaseFilter, RegexTokenizer
 from whoosh.fields import Schema, TEXT, ID, KEYWORD
-from whoosh.qparser import QueryParser, OrGroup
+from whoosh.qparser import MultifieldParser, OrGroup
 from whoosh.query import And, Term
 from .db_helpers import session_scope
 from .models import Meme
@@ -20,11 +21,16 @@ logger = logging.getLogger(__name__)
 # several threads. One process owns the index, so a process-wide lock is enough.
 _write_lock = threading.RLock()
 
+# The default analyzer keeps "my_cat.png" as one token; splitting on everything but letters and digits makes
+# "cat" find it. Old indexes are rebuilt at startup, so changing the analyzer needs no migration.
+_FILENAME_ANALYZER = RegexTokenizer(r"[^\W_]+") | LowercaseFilter()
+
+
 def get_schema() -> Schema:
     """Define Whoosh schema for memes."""
     return Schema(
         id=ID(stored=True),
-        filename=TEXT(stored=True, field_boost=2.0),
+        filename=TEXT(stored=True, field_boost=2.0, analyzer=_FILENAME_ANALYZER),
         description=TEXT(stored=True),
         category=TEXT(stored=True, field_boost=1.5),
         keywords=TEXT(stored=True, field_boost=1.5),
@@ -217,8 +223,9 @@ def search_memes(query_text: str, limit: int = 50, offset: int = 0) -> List[dict
         ix = storage.open_index()
         searcher = ix.searcher()
         
-        parser = QueryParser(
-            "description",
+        # A bare term matches title, description, category, tags and text in the image; `field:term` still targets one field.
+        parser = MultifieldParser(
+            ["filename", "description", "category", "keywords", "text_in_image"],
             schema=ix.schema,
             group=OrGroup,
         )
