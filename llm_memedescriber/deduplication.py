@@ -2,22 +2,23 @@
 
 import logging
 import datetime
+import time
 from io import BytesIO
 from typing import List, Optional, Set, FrozenSet
 
 import imagehash
 from PIL import Image
 from sqlalchemy import delete
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlmodel import Session, select
 
 from . import media_tools
-from .constants import DUPLICATE_THRESHOLD, VIDEO_FRAME_TIMESTAMP
-from .db_helpers import lock_meme, session_scope
+from .constants import DUPLICATE_THRESHOLD, INITIAL_DB_BACKOFF, MAX_DB_RETRY_ATTEMPTS, VIDEO_FRAME_TIMESTAMP
+from .db_helpers import meme_locks, session_scope
 from .models import Meme, Duplicate, DuplicateGroup, MemeDuplicateGroup
 from .layout import delete_meme_files
 from .object_store import ObjectStore, StorageError
-from .search import add_meme_to_index, remove_memes_from_index
+from .search import apply_index_update, prepare_index_update, remove_memes_from_index
 
 logger = logging.getLogger(__name__)
 
@@ -229,7 +230,7 @@ def list_pair_exceptions(session: Session) -> List[Duplicate]:
 
 
 def merge_duplicates(
-    session: Session,
+    engine,
     store: ObjectStore,
     primary_id: str,
     duplicate_ids: List[str],
@@ -241,36 +242,64 @@ def merge_duplicates(
     With `merge_metadata`, keywords and descriptions of the duplicates (only those in `metadata_sources` when
     given) are merged into the primary. The primary is never deleted, even if it is listed among the duplicates.
     Returns how many memes were deleted: 0 when nothing was merged (unknown primary, no listed duplicate exists).
-    Files go before the rows, under the memes' locks. A duplicate whose files cannot be deleted is left as it was
-    (and contributes no metadata); after the others are done a StorageError names it and the call can be repeated.
-    Database errors propagate.
+    Everything runs under the memes' locks, on short pooled sessions that are never held while the store is slow.
+    Files go before the rows. A duplicate whose files cannot be deleted is left as it was (and contributes no
+    metadata); after the others are done a StorageError names it and the call can be repeated. Database errors
+    propagate.
     """
-    try:
-        for locked_id in sorted({primary_id, *duplicate_ids}):  # held until the commit below; sorted: no deadlocks
-            lock_meme(session, locked_id)
-        primary = session.get(Meme, primary_id)
-        if not primary:
-            logger.error("Primary meme %s not found", primary_id)
-            return 0
-
-        duplicates = session.exec(
-            select(Meme).where(Meme.id.in_([i for i in duplicate_ids if i != primary_id]))
-        ).all()
-        if not duplicates:
-            logger.warning("No duplicate memes found for merge")
-            return 0
+    with meme_locks(engine, {primary_id, *duplicate_ids}):
+        with session_scope(engine) as session:
+            if session.get(Meme, primary_id) is None:
+                logger.error("Primary meme %s not found", primary_id)
+                return 0
+            duplicates = session.exec(
+                select(Meme).where(Meme.id.in_([i for i in duplicate_ids if i != primary_id]))
+            ).all()
+            if not duplicates:
+                logger.warning("No duplicate memes found for merge")
+                return 0
+            doomed = [(dup.id, dup.storage_key) for dup in duplicates]
 
         # Files first, per duplicate: one whose files cannot be deleted stays untouched (row and metadata) and can be
         # retried, while the others are merged and removed as asked.
-        deleted, failed = [], []
-        for dup in duplicates:
+        deleted_ids, failed = [], []
+        for dup_id, key in doomed:
             try:
-                delete_meme_files(store, dup.id, dup.storage_key)
-                deleted.append(dup)
+                delete_meme_files(store, dup_id, key)
+                deleted_ids.append(dup_id)
             except OSError as e:
-                logger.error("Failed to delete the files of %s: %s", dup.id, e)
-                failed.append(dup.id)
+                logger.error("Failed to delete the files of %s: %s", dup_id, e)
+                failed.append(dup_id)
 
+        # The files are gone, so the rows must follow even through a transient database error: retry it here, still
+        # under the locks (otherwise the next sync would drop the rows and the metadata with them).
+        for attempt in range(MAX_DB_RETRY_ATTEMPTS):
+            try:
+                index_update = _merge_rows(engine, primary_id, deleted_ids, merge_metadata, metadata_sources)
+                break
+            except OperationalError:
+                if attempt == MAX_DB_RETRY_ATTEMPTS - 1:
+                    raise
+                time.sleep(INITIAL_DB_BACKOFF * 2 ** attempt)
+
+    remove_memes_from_index(deleted_ids)
+    apply_index_update(index_update)
+    logger.info("Merged %d duplicates into %s", len(deleted_ids), primary_id)
+    if failed:
+        raise StorageError(f"Merged {len(deleted_ids)} of {len(deleted_ids) + len(failed)} duplicates; "
+                           f"the files of {', '.join(failed)} could not be deleted, try again")
+    return len(deleted_ids)
+
+
+def _merge_rows(engine, primary_id: str, deleted_ids: List[str], merge_metadata: bool,
+                metadata_sources: Optional[List[str]]):
+    """Merge the metadata of the already-deleted duplicates into the primary and drop their rows, in one transaction.
+
+    Returns the search-index update for the primary.
+    """
+    with session_scope(engine) as session:
+        primary = session.get(Meme, primary_id)
+        deleted = session.exec(select(Meme).where(Meme.id.in_(deleted_ids))).all() if deleted_ids else []
         if merge_metadata:
             all_keywords = set()
             all_descriptions = []
@@ -296,26 +325,17 @@ def merge_duplicates(
                     primary.description = all_descriptions[0]
         session.add(primary)
 
-        deleted_ids = [dup.id for dup in deleted]
         for dup in deleted:
             session.delete(dup)  # its group links, pairs and share tokens go with it
-        session.commit()  # releases the locks: nothing could re-create these memes while their files were being removed
-        remove_memes_from_index(deleted_ids)
-        add_meme_to_index(primary)  # its keywords/description may have been merged
+        session.flush()
 
         # A group left with fewer than two members is no group
         for group in session.exec(select(DuplicateGroup)).all():
             members = session.exec(select(MemeDuplicateGroup).where(MemeDuplicateGroup.group_id == group.id)).all()
             if len(members) <= 1:
                 session.delete(group)
+        index_update = prepare_index_update([primary])  # read before commit() expires the object
         session.commit()
+        return index_update
 
-        logger.info("Merged %d duplicates into %s", len(deleted), primary_id)
-        if failed:
-            raise StorageError(f"Merged {len(deleted)} of {len(deleted) + len(failed)} duplicates; "
-                               f"the files of {', '.join(failed)} could not be deleted, try again")
-        return len(deleted)
 
-    except Exception:
-        session.rollback()
-        raise

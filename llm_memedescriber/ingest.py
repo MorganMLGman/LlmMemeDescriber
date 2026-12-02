@@ -15,7 +15,7 @@ from sqlmodel import select
 
 from . import media_tools
 from .constants import INBOX_SETTLE_SECONDS, MAX_FILENAME_LENGTH, get_extension, get_mime_type, is_supported, is_video, sanitize_filename
-from .db_helpers import lock_meme, session_scope
+from .db_helpers import meme_locks, session_scope
 from .deduplication import phash_of
 from .layout import (INBOX_PREFIX, ORIGINALS_PREFIX, PREVIEWS_PREFIX, REJECTED_PREFIX, UPLOADS_PREFIX,
                      delete_meme_files, original_key)
@@ -66,22 +66,24 @@ def ingest(engine, store: ObjectStore, data: bytes, filename: str) -> IngestResu
     meme_id = hashlib.sha256(data).hexdigest()
     key = original_key(meme_id, extension)
 
-    with session_scope(engine) as session:
-        lock_meme(session, meme_id)  # a concurrent ingest, delete or merge of this file waits here
-        existing = session.get(Meme, meme_id)
-        if existing is not None:
-            if not store.exists(existing.storage_key):  # the row outlived its file: the file coming in again restores it
-                store.put(existing.storage_key, data, content_type=content_type)
+    with meme_locks(engine, [meme_id]):  # a concurrent ingest, delete or merge of this file waits here
+        with session_scope(engine) as session:
+            existing = session.get(Meme, meme_id)
+            existing_key = existing.storage_key if existing is not None else None
+        if existing_key is not None:
+            if not store.exists(existing_key):  # the row outlived its file: the file coming in again restores it
+                store.put(existing_key, data, content_type=content_type)
                 logger.info("Restored the missing file of %s", meme_id)
             return IngestResult(meme_id, created=False)
 
         store.put(key, data, content_type=content_type)
         meme = Meme(id=meme_id, filename=name, storage_key=key, content_type=content_type, size=len(data),
                     phash=phash, status="pending")
-        session.add(meme)
-        session.flush()
-        index_update = prepare_index_update([meme])  # read before commit() expires the object
-        session.commit()
+        with session_scope(engine) as session:
+            session.add(meme)
+            session.flush()
+            index_update = prepare_index_update([meme])  # read before commit() expires the object
+            session.commit()
     apply_index_update(index_update)
     logger.info("Ingested %s as %s (%d bytes)", name, meme_id, len(data))
     return IngestResult(meme_id, created=True)
@@ -99,15 +101,18 @@ def delete_meme(engine, store: ObjectStore, meme_id: str) -> Optional[DeletedMem
     Files go first, under the meme's lock: if the files cannot be removed (OSError) nothing else changes and the
     call can simply be repeated. Returns None when there is no such meme.
     """
-    with session_scope(engine) as session:
-        lock_meme(session, meme_id)
-        meme = session.get(Meme, meme_id)
-        if meme is None:
-            return None
-        deleted = DeletedMeme(meme.id, meme.filename)
-        delete_meme_files(store, meme.id, meme.storage_key)
-        session.delete(meme)
-        session.commit()
+    with meme_locks(engine, [meme_id]):
+        with session_scope(engine) as session:
+            meme = session.get(Meme, meme_id)
+            if meme is None:
+                return None
+            deleted, key = DeletedMeme(meme.id, meme.filename), meme.storage_key
+        delete_meme_files(store, meme_id, key)
+        with session_scope(engine) as session:
+            row = session.get(Meme, meme_id)
+            if row is not None:
+                session.delete(row)  # links, pairs and share tokens go with it
+                session.commit()
     remove_memes_from_index([meme_id])
     return deleted
 
@@ -183,14 +188,18 @@ def drop_memes_without_files(engine, store: ObjectStore) -> int:
     gone = [meme_id for meme_id, key in rows if key not in present]
     removed = []
     for meme_id in sorted(gone):
-        with session_scope(engine) as session:
-            lock_meme(session, meme_id)
-            row = session.get(Meme, meme_id)
-            if row is None or store.exists(row.storage_key):  # re-checked under the lock: an ingest may have restored it
+        with meme_locks(engine, [meme_id]):
+            with session_scope(engine) as session:
+                row = session.get(Meme, meme_id)
+                key = row.storage_key if row is not None else None
+            if key is None or store.exists(key):  # re-checked under the lock: an ingest may have restored it
                 continue
-            session.delete(row)  # links, pairs and share tokens go with it
-            session.commit()
-            removed.append(meme_id)
+            with session_scope(engine) as session:
+                row = session.get(Meme, meme_id)
+                if row is not None:
+                    session.delete(row)  # links, pairs and share tokens go with it
+                    session.commit()
+                    removed.append(meme_id)
     if removed:
         remove_memes_from_index(removed)
         logger.warning("Removed %d meme(s) whose file is no longer in the store", len(removed))

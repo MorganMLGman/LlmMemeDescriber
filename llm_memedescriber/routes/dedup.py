@@ -227,13 +227,12 @@ def merge_duplicate_memes(request: Request, merge_request: MergeDuplicatesReques
     if store is None:
         raise HTTPException(status_code=503, detail='Storage is not available')
 
-    with session_scope(engine) as session:
-        try:
-            merged = merge_duplicates(session, store, merge_request.primary_id, merge_request.duplicate_ids,
-                                      merge_metadata=merge_request.merge_metadata,
-                                      metadata_sources=merge_request.metadata_sources)
-        except OSError as exc:
-            raise HTTPException(status_code=500, detail=f"Failed to delete from storage: {exc}")
+    try:
+        merged = merge_duplicates(engine, store, merge_request.primary_id, merge_request.duplicate_ids,
+                                  merge_metadata=merge_request.merge_metadata,
+                                  metadata_sources=merge_request.metadata_sources)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to delete from storage: {exc}")
     if not merged:
         raise HTTPException(status_code=404, detail="Primary meme or duplicates not found")
 
@@ -288,11 +287,10 @@ def delete_duplicate_group(request: Request, merge_request: MergeDuplicatesReque
     if store is None:
         raise HTTPException(status_code=503, detail='Storage is not available')
 
-    with session_scope(engine) as session:
-        try:
-            deleted = merge_duplicates(session, store, merge_request.primary_id, merge_request.duplicate_ids, merge_metadata=False)
-        except OSError as exc:
-            raise HTTPException(status_code=500, detail=f"Failed to delete from storage: {exc}")
+    try:
+        deleted = merge_duplicates(engine, store, merge_request.primary_id, merge_request.duplicate_ids, merge_metadata=False)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to delete from storage: {exc}")
     if not deleted:
         raise HTTPException(status_code=404, detail="Primary meme or duplicates not found")
 

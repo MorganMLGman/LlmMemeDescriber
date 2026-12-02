@@ -136,6 +136,7 @@ def sanitize_filename(filename: str) -> str:
     
     return sanitized
 
+MAX_CONCURRENT_MUTATIONS = 8  # operations per process that create/delete memes and touch the object store at once
 MIGRATION_LOCK_KEY = 0x4D454D46  # advisory-lock id held while migrating: instances starting together take turns
 SYNC_LOCK_KEY = 0x4D454D45  # advisory-lock id of the sync cycle: one instance at a time runs it
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024

@@ -160,7 +160,7 @@ def test_merging_duplicates_removes_them_and_reindexes_the_primary(make_engine, 
         dup = meme(session, store, "dup.png", description="from the duplicate")
         dup_key = dup.storage_key
 
-        assert merge_duplicates(session, store, meme_id("keep.png"), [meme_id("dup.png")])
+        assert merge_duplicates(session.get_bind(), store, meme_id("keep.png"), [meme_id("dup.png")])
 
     assert store.deleted == [dup_key]
     assert list(indexed()) == ["keep.png"]

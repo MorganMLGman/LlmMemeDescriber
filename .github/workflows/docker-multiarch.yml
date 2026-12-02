@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@v4
       
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
           python-version: '3.14'
       
@@ -115,7 +115,7 @@ jobs:
       - name: Test Python imports
         run: |
           docker run --rm --platform ${{ matrix.platform }} --entrypoint /app/.venv/bin/python \
-            ${{ steps.meta.outputs.tag }} -c "import pydantic_core._pydantic_core; print('✅ Python imports OK')"
+            ${{ steps.meta.outputs.tag }} -c "import pydantic_core._pydantic_core, psycopg, boto3, argon2, PIL, llm_memedescriber.ingest; print('✅ Python imports OK')"
       
       - name: Test ffmpeg availability
         run: |

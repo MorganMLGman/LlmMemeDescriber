@@ -8,6 +8,7 @@ avoid scattering small helpers across multiple files.
 import os
 import logging
 import pytest
+from sqlalchemy.exc import OperationalError
 from sqlmodel import select
 
 from llm_memedescriber.deduplication import (
@@ -338,7 +339,7 @@ def test_mark_false_positive_sets_flag_and_removes_links(db_session):
 
 
 def test_merge_duplicates_primary_missing_returns_false(db_session, store):
-    assert merge_duplicates(db_session, store, meme_id("nope.png"), [meme_id("a.png")]) == 0
+    assert merge_duplicates(db_session.get_bind(), store, meme_id("nope.png"), [meme_id("a.png")]) == 0
 
 
 def test_merge_duplicates_no_duplicates_returns_false(db_session, store):
@@ -347,7 +348,7 @@ def test_merge_duplicates_no_duplicates_returns_false(db_session, store):
     session.add(primary)
     session.commit()
 
-    assert merge_duplicates(session, store, primary.id, [meme_id("missing.png")]) == 0
+    assert merge_duplicates(session.get_bind(), store, primary.id, [meme_id("missing.png")]) == 0
     assert store.deleted == []
 
 
@@ -357,7 +358,7 @@ def test_merge_duplicates_never_deletes_primary_listed_among_duplicates(db_sessi
     session.add(primary)
     session.commit()
 
-    assert merge_duplicates(session, store, primary.id, [primary.id]) == 0
+    assert merge_duplicates(session.get_bind(), store, primary.id, [primary.id]) == 0
 
     assert session.get(Meme, primary.id) is not None
     assert store.deleted == []
@@ -372,8 +373,9 @@ def test_merge_duplicates_merges_metadata_and_deletes(db_session, store):
     session.commit()
     d1_id, d1_key, d2_id, d2_key = d1.id, d1.storage_key, d2.id, d2.storage_key
 
-    res = merge_duplicates(session, store, primary.id, [d1_id, d2_id], merge_metadata=True)
+    res = merge_duplicates(session.get_bind(), store, primary.id, [d1_id, d2_id], merge_metadata=True)
     assert res == 2
+    session.expire_all()  # the merge committed on sessions of its own
 
     p = session.get(Meme, primary.id)
     assert p is not None
@@ -401,7 +403,7 @@ def test_merge_duplicates_deletes_previews_of_duplicates(db_session, store):
     store.put(dup_preview, b"x")
     store.put(primary_preview, b"x")
 
-    assert merge_duplicates(session, store, primary.id, [dup_id], merge_metadata=False) == 1
+    assert merge_duplicates(session.get_bind(), store, primary.id, [dup_id], merge_metadata=False) == 1
 
     assert dup_preview in store.deleted and dup_key in store.deleted
     assert not store.exists(dup_preview)
@@ -416,7 +418,8 @@ def test_merge_duplicates_respects_metadata_sources(db_session, store):
     session.add_all([primary, d1, d2])
     session.commit()
 
-    res = merge_duplicates(session, store, primary.id, [d1.id, d2.id], merge_metadata=True, metadata_sources=[d1.id])
+    res = merge_duplicates(session.get_bind(), store, primary.id, [d1.id, d2.id], merge_metadata=True, metadata_sources=[d1.id])
+    session.expire_all()
     assert res == 2
 
     p = session.get(Meme, primary.id)
@@ -436,7 +439,7 @@ def test_a_duplicate_whose_file_cannot_be_deleted_stays_intact_while_the_others_
 
     failing_store = RecordingStore(str(tmp_path / "media"), fail_delete_on=[bad_key])
     with pytest.raises(OSError, match="try again"):
-        merge_duplicates(session, failing_store, primary_id, [good_id, bad_id])
+        merge_duplicates(session.get_bind(), failing_store, primary_id, [good_id, bad_id])
 
     session.expire_all()
     assert session.get(Meme, good_id) is None                      # merged and removed as asked
@@ -444,7 +447,8 @@ def test_a_duplicate_whose_file_cannot_be_deleted_stays_intact_while_the_others_
     keywords = session.get(Meme, primary_id).keywords
     assert "from-good" in keywords and "from-bad" not in keywords  # only what was actually merged
 
-    assert merge_duplicates(session, RecordingStore(str(tmp_path / "media")), primary_id, [bad_id]) == 1
+    assert merge_duplicates(session.get_bind(), RecordingStore(str(tmp_path / "media")), primary_id, [bad_id]) == 1
+    session.expire_all()
     assert session.get(Meme, bad_id) is None and "from-bad" in session.get(Meme, primary_id).keywords
 
 
@@ -465,14 +469,14 @@ def test_merge_duplicates_cleans_up_groups(db_session, store):
     ])
     session.commit()
 
-    res = merge_duplicates(session, store, primary.id, [dup1_id], merge_metadata=False)
+    res = merge_duplicates(session.get_bind(), store, primary.id, [dup1_id], merge_metadata=False)
     assert res == 1
 
     remaining = session.exec(select(MemeDuplicateGroup).where(MemeDuplicateGroup.group_id == group_id)).all()
     assert len(remaining) == 2
     assert session.get(DuplicateGroup, group_id) is not None
 
-    res2 = merge_duplicates(session, store, primary.id, [dup2_id], merge_metadata=False)
+    res2 = merge_duplicates(session.get_bind(), store, primary.id, [dup2_id], merge_metadata=False)
     assert res2 == 1
 
     # A group left with a single member is dropped
@@ -480,26 +484,51 @@ def test_merge_duplicates_cleans_up_groups(db_session, store):
     assert session.exec(select(MemeDuplicateGroup)).all() == []
 
 
-def test_merge_duplicates_rolls_back_on_exception(monkeypatch, db_session, store):
+def test_a_database_error_while_merging_rolls_everything_back_and_is_raised(monkeypatch, db_session, store):
+    from sqlmodel import Session as SqlSession
     session = db_session
-    primary = make_meme("rprim.png", phash=hex_ones(0))
-    dup = make_meme("rdup.png", phash=hex_ones(0))
+    primary = make_meme("rprim.png", phash=hex_ones(0), keywords="mine")
+    dup = make_meme("rdup.png", phash=hex_ones(0), keywords="theirs")
     session.add_all([primary, dup])
     session.commit()
     primary_id, dup_id = primary.id, dup.id
+    monkeypatch.setattr("llm_memedescriber.deduplication.time.sleep", lambda s: None)
 
-    def bad_commit():
-        raise RuntimeError("commit failed")
-    monkeypatch.setattr(session, 'commit', bad_commit)
+    def bad_commit(self):
+        raise OperationalError("COMMIT", {}, Exception("connection lost"))
+    monkeypatch.setattr(SqlSession, "commit", bad_commit)
 
-    called = {}
-    def fake_rb():
-        called['rb'] = True
-    monkeypatch.setattr(session, 'rollback', fake_rb)
+    with pytest.raises(OperationalError):  # a database error is an error, not "nothing to merge"
+        merge_duplicates(session.get_bind(), store, primary_id, [dup_id])
 
-    with pytest.raises(RuntimeError, match="commit failed"):  # a database error is an error, not "nothing to merge"
-        merge_duplicates(session, store, primary_id, [dup_id], merge_metadata=False)
-    assert 'rb' in called
+    monkeypatch.undo()
+    session.expire_all()
+    assert session.get(Meme, dup_id) is not None and session.get(Meme, primary_id).keywords == "mine"
+
+
+def test_a_transient_database_error_after_the_files_are_gone_is_retried_not_lost(monkeypatch, db_session, store):
+    from sqlmodel import Session as SqlSession
+    session = db_session
+    primary = make_meme("tprim.png", phash=hex_ones(0), keywords="mine")
+    dup = make_meme("tdup.png", phash=hex_ones(0), keywords="theirs")
+    session.add_all([primary, dup])
+    session.commit()
+    primary_id, dup_id = primary.id, dup.id
+    monkeypatch.setattr("llm_memedescriber.deduplication.time.sleep", lambda s: None)
+    real_commit, calls = SqlSession.commit, []
+
+    def flaky_commit(self):
+        calls.append(1)
+        if len(calls) == 1:
+            raise OperationalError("COMMIT", {}, Exception("deadlock detected"))
+        return real_commit(self)
+    monkeypatch.setattr(SqlSession, "commit", flaky_commit)
+
+    assert merge_duplicates(session.get_bind(), store, primary_id, [dup_id]) == 1
+
+    monkeypatch.undo()
+    session.expire_all()
+    assert session.get(Meme, dup_id) is None and "theirs" in session.get(Meme, primary_id).keywords
 
 
 def test_list_pair_exceptions_empty(db_session):

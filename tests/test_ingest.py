@@ -2,13 +2,14 @@
 import datetime
 import hashlib
 import threading
+import time
 
 import pytest
 from sqlmodel import Session, select
 
 from llm_memedescriber import ingest as ingest_module
 from llm_memedescriber import search
-from llm_memedescriber.db_helpers import lock_meme
+from llm_memedescriber.db_helpers import meme_locks
 from llm_memedescriber.ingest import (IngestError, delete_meme, delete_orphan_previews, drop_memes_without_files,
                                       ingest, scan_inbox)
 from llm_memedescriber.layout import INBOX_PREFIX, ORIGINALS_PREFIX, REJECTED_PREFIX, preview_key
@@ -348,8 +349,7 @@ def hold_lock(engine, meme_id):
     held, release = threading.Event(), threading.Event()
 
     def run():
-        with Session(engine) as session:
-            lock_meme(session, meme_id)
+        with meme_locks(engine, [meme_id]):
             held.set()
             release.wait(10)
     thread = threading.Thread(target=run)
@@ -439,8 +439,96 @@ def test_merge_waits_for_a_concurrent_operation_on_any_of_its_memes(db_engine, s
     _, dup = store_meme(db_engine, store, "dup.png", 2)
 
     def merge():
-        with Session(db_engine) as session:
-            merge_duplicates(session, store, keep, [dup])
+        merge_duplicates(db_engine, store, keep, [dup])
 
     assert runs_only_after_release(db_engine, dup, merge)
     assert [m.id for m in rows(db_engine)] == [keep]
+
+
+# ---- the application's pool is never held while the store is slow ----
+
+@pytest.fixture
+def tiny_pool_engine(make_database):
+    """An engine with ONE pooled connection and a short wait: any code holding it across slow I/O starves the others."""
+    from sqlalchemy import create_engine
+    engine = create_engine(make_database(), pool_size=1, max_overflow=0, pool_timeout=3)
+    yield engine
+    engine.dispose()
+
+
+def pool_is_free(engine) -> bool:
+    from sqlalchemy import text
+    with engine.connect() as connection:
+        return connection.execute(text("SELECT 1")).scalar() == 1
+
+
+def run_while_the_store_is_stuck(engine, store, operation, stuck_method):
+    """Run `operation` in a thread that blocks inside `store.<stuck_method>`; report whether the pool stayed usable."""
+    inside, release = threading.Event(), threading.Event()
+    real = getattr(store, stuck_method)
+
+    def stuck(*args, **kwargs):
+        inside.set()
+        release.wait(10)
+        return real(*args, **kwargs)
+    setattr(store, stuck_method, stuck)
+    worker = threading.Thread(target=operation)
+    worker.start()
+    try:
+        assert inside.wait(5)
+        return pool_is_free(engine)
+    finally:
+        release.set()
+        worker.join(10)
+
+
+def test_ingest_does_not_hold_the_pool_while_the_store_writes(tiny_pool_engine, store):
+    assert run_while_the_store_is_stuck(tiny_pool_engine, store, lambda: ingest(tiny_pool_engine, store, PNG, "a.png"), "put")
+
+
+def test_delete_does_not_hold_the_pool_while_the_store_deletes(tiny_pool_engine, store):
+    _, meme_id = store_meme(tiny_pool_engine, store, "a.png", 1)
+
+    assert run_while_the_store_is_stuck(tiny_pool_engine, store, lambda: delete_meme(tiny_pool_engine, store, meme_id), "delete")
+
+
+def test_merge_does_not_hold_the_pool_while_the_store_deletes(tiny_pool_engine, store):
+    from llm_memedescriber.deduplication import merge_duplicates
+    _, keep = store_meme(tiny_pool_engine, store, "keep.png", 1)
+    _, dup = store_meme(tiny_pool_engine, store, "dup.png", 2)
+
+    def merge():
+        merge_duplicates(tiny_pool_engine, store, keep, [dup])
+
+    assert run_while_the_store_is_stuck(tiny_pool_engine, store, merge, "delete")
+
+
+def test_the_lost_file_cleanup_does_not_hold_the_pool_while_it_checks_the_store(tiny_pool_engine, store):
+    key, _ = store_meme(tiny_pool_engine, store, "a.png", 1)
+    store_meme(tiny_pool_engine, store, "keeper.png", 2)
+    store.delete(key)
+
+    assert run_while_the_store_is_stuck(tiny_pool_engine, store, lambda: drop_memes_without_files(tiny_pool_engine, store), "exists")
+
+
+def test_the_number_of_simultaneous_mutations_is_bounded(db_engine, monkeypatch):
+    from llm_memedescriber import db_helpers
+    monkeypatch.setattr(db_helpers, "_mutation_slots", threading.BoundedSemaphore(2))
+    inside, peak, lock = [0], [0], threading.Lock()
+
+    def work(i):
+        with meme_locks(db_engine, [f"{i + 1:x}".ljust(64, "0")]):  # distinct lock keys: only the semaphore limits them
+            with lock:
+                inside[0] += 1
+                peak[0] = max(peak[0], inside[0])
+            time.sleep(0.3)  # long enough for every thread that is allowed in to overlap
+            with lock:
+                inside[0] -= 1
+
+    threads = [threading.Thread(target=work, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+
+    assert peak[0] == 2

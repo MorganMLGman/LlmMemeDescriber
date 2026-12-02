@@ -5,13 +5,18 @@ creation/cleanup of `sqlmodel.Session` instances so callers don't repeat
 `with Session(engine) as session:` everywhere.
 """
 from contextlib import contextmanager
-from typing import Iterator, Optional, Union
+from typing import Iterable, Iterator, Optional, Union
 import datetime
 import json
+import threading
+import weakref
 
-from sqlalchemy import text
+from sqlalchemy import create_engine, text
+from sqlalchemy.pool import NullPool
 from sqlmodel import Session
 import logging
+
+from .constants import MAX_CONCURRENT_MUTATIONS
 
 logger = logging.getLogger(__name__)
 
@@ -35,14 +40,38 @@ def session_scope(engine) -> Iterator[Session]:
             logger.exception("Failed to close DB session: %s", e)
 
 
-def lock_meme(session: Session, meme_id: str) -> None:
-    """Hold an advisory lock on this meme until the session's transaction ends (commit, rollback or close).
+_mutation_slots = threading.BoundedSemaphore(MAX_CONCURRENT_MUTATIONS)
+_lock_engines: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+_lock_engines_guard = threading.Lock()
 
-    Everything that creates, restores or removes a meme's row and its files takes it first, so those steps never
-    interleave for one meme, in this process or in another one using the same database. Take the locks of several
-    memes in sorted id order.
+
+def _lock_engine(engine):
+    """An engine for the advisory-lock connections of `engine`'s database: no pool, so they never take a slot from it."""
+    with _lock_engines_guard:
+        if engine not in _lock_engines:
+            _lock_engines[engine] = create_engine(engine.url, poolclass=NullPool)
+        return _lock_engines[engine]
+
+
+@contextmanager
+def meme_locks(engine, meme_ids: Iterable[str]) -> Iterator[None]:
+    """Hold an advisory lock on each of these memes for the duration of the block.
+
+    Everything that creates, restores or removes a meme's row and its files runs inside it, so those steps never
+    interleave for one meme, in this process or in another one using the same database. The locks sit on a
+    connection of their own (session-level, released when it closes), so the application's pool is only used for
+    the short queries inside the block, never held while the object store is slow. At most
+    MAX_CONCURRENT_MUTATIONS blocks run at once per process, which also bounds those extra connections.
     """
-    session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": int(meme_id[:15], 16)})  # 60 bits: fits a bigint
+    keys = sorted({int(meme_id[:15], 16) for meme_id in meme_ids})  # 60 bits: fits a bigint; sorted: no deadlocks
+    with _mutation_slots:
+        connection = _lock_engine(engine).connect().execution_options(isolation_level="AUTOCOMMIT")
+        try:
+            for key in keys:
+                connection.execute(text("SELECT pg_advisory_lock(:key)"), {"key": key})
+            yield
+        finally:
+            connection.close()  # NullPool: the session ends here, and with it every lock
 
 
 def log_audit_action(
