@@ -5,6 +5,7 @@ import subprocess
 
 import pytest
 
+from llm_memedescriber import media_tools
 from llm_memedescriber.storage import WebDavStorage
 
 from tests._helpers import FakeClient, FakeClientOpen
@@ -228,96 +229,23 @@ def test_download_file_raises_ioerror_on_other_exception():
         s.download_file('x')
 
 
-def test_extract_video_frame_success(monkeypatch):
+def test_extract_video_frame_hands_the_downloaded_bytes_to_ffmpeg_tools(monkeypatch):
     s = WebDavStorage('http://example')
     monkeypatch.setattr(WebDavStorage, 'download_file', lambda self, p: b'video-data')
-    def fake_run(cmd, *args, **kwargs):
-        # Only create output file for actual ffmpeg extraction commands (contains -y)
-        if '-y' in cmd and len(cmd) > 0:
-            tmp_frame = cmd[-1]
-            with open(tmp_frame, 'wb') as f:
-                f.write(b'jpeg-data')
-        class R:
-            returncode = 0
-            stderr = b''
-        return R()
-    monkeypatch.setattr(subprocess, 'run', fake_run)
-    out = s.extract_video_frame('video.mp4', timestamp=1.0)
-    assert out == b'jpeg-data'
+    seen = {}
 
+    def fake_extract(data, timestamp, label):
+        seen.update(data=data, timestamp=timestamp, label=label)
+        return b'frame'
+    monkeypatch.setattr(media_tools, 'extract_video_frame', fake_extract)
 
-def test_extract_video_frame_fallback_on_short_video(monkeypatch):
-    s = WebDavStorage('http://example')
-    monkeypatch.setattr(WebDavStorage, 'download_file', lambda self, p: b'video-data')
-    def fake_run(cmd, *args, **kwargs):
-        fake_run.calls += 1
-        if fake_run.calls == 1:
-            class R:
-                returncode = 1
-                stderr = b'Immediate exit requested'
-            return R()
-        else:
-            # Only create output file for actual ffmpeg extraction commands (contains -y)
-            if '-y' in cmd and len(cmd) > 0:
-                tmp_frame = cmd[-1]
-                with open(tmp_frame, 'wb') as f:
-                    f.write(b'jpeg-fallback')
-            class R:
-                returncode = 0
-                stderr = b''
-            return R()
-    fake_run.calls = 0
-    monkeypatch.setattr(subprocess, 'run', fake_run)
-    out = s.extract_video_frame('short.mp4', timestamp=10.0)
-    assert out == b'jpeg-fallback'
-
-
-def test_extract_video_frame_fallback_fails_raises(monkeypatch):
-    s = WebDavStorage('http://example')
-    monkeypatch.setattr(WebDavStorage, 'download_file', lambda self, p: b'video-data')
-    def fake_run(cmd, *args, **kwargs):
-        fake_run.calls += 1
-        if fake_run.calls == 1:
-            class R:
-                returncode = 1
-                stderr = b'Immediate exit requested'
-            return R()
-        else:
-            class R:
-                returncode = 1
-                stderr = b'fallback fail'
-            return R()
-    fake_run.calls = 0
-    monkeypatch.setattr(subprocess, 'run', fake_run)
-    with pytest.raises(IOError):
-        s.extract_video_frame('short.mp4', timestamp=10.0)
-
-
-def test_extract_video_frame_timeout_raises(monkeypatch):
-    s = WebDavStorage('http://example')
-    monkeypatch.setattr(WebDavStorage, 'download_file', lambda self, p: b'video-data')
-    def fake_run(cmd, *args, **kwargs):
-        raise subprocess.TimeoutExpired(cmd, kwargs.get('timeout', 1))
-    monkeypatch.setattr(subprocess, 'run', fake_run)
-    with pytest.raises(IOError):
-        s.extract_video_frame('video.mp4', timestamp=1.0)
-
-
-def test_extract_video_frame_no_output_raises(monkeypatch):
-    s = WebDavStorage('http://example')
-    monkeypatch.setattr(WebDavStorage, 'download_file', lambda self, p: b'video-data')
-    def fake_run(cmd, *args, **kwargs):
-        class R:
-            returncode = 0
-            stderr = b''
-        return R()
-    monkeypatch.setattr(subprocess, 'run', fake_run)
-    with pytest.raises(IOError):
-        s.extract_video_frame('video.mp4', timestamp=1.0)
+    assert s.extract_video_frame('video.mp4', timestamp=2.5) == b'frame'
+    assert seen == {'data': b'video-data', 'timestamp': 2.5, 'label': 'video.mp4'}
 
 
 def test_extract_video_frame_download_filenotfound(monkeypatch):
     s = WebDavStorage('http://example')
+
     def dl(self, p):
         raise FileNotFoundError('missing')
     monkeypatch.setattr(WebDavStorage, 'download_file', dl)
@@ -325,46 +253,13 @@ def test_extract_video_frame_download_filenotfound(monkeypatch):
         s.extract_video_frame('video.mp4', timestamp=1.0)
 
 
-def test_extract_video_frame_ffmpeg_non_immediate_failure_raises(monkeypatch):
+@pytest.mark.parametrize("name, expected", [("clip.mkv", "clip.mp4"), ("a.b.mkv", "a.b.mp4"), ("noext", "noext.mp4")])
+def test_transcode_returns_the_mp4_under_the_new_name(monkeypatch, name, expected):
     s = WebDavStorage('http://example')
-    monkeypatch.setattr(WebDavStorage, 'download_file', lambda self, p: b'video-data')
-    def fake_run(cmd, *args, **kwargs):
-        class R:
-            returncode = 1
-            stderr = b'unsupported codec or file'
-        return R()
-    monkeypatch.setattr(subprocess, 'run', fake_run)
-    with pytest.raises(IOError) as excinfo:
-        s.extract_video_frame('video.mp4', timestamp=1.0)
-    assert 'Failed to extract video frame' in str(excinfo.value)
-    assert 'FFmpeg failed to extract frame' in str(excinfo.value)
+    monkeypatch.setattr(WebDavStorage, 'download_file', lambda self, p: b'mkv-data')
+    monkeypatch.setattr(media_tools, 'transcode_mkv_to_mp4', lambda data, label: b'mp4:' + data)
 
-
-def test_extract_video_frame_unlink_exceptions_are_swallowed(monkeypatch):
-    s = WebDavStorage('http://example')
-    monkeypatch.setattr(WebDavStorage, 'download_file', lambda self, p: b'video-data')
-    def fake_run(cmd, *args, **kwargs):
-        # Only create output file for actual ffmpeg extraction commands (contains -y)
-        if '-y' in cmd and len(cmd) > 0:
-            tmp_frame = cmd[-1]
-            with open(tmp_frame, 'wb') as f:
-                f.write(b'jpeg-ok')
-        class R:
-            returncode = 0
-            stderr = b''
-        return R()
-    monkeypatch.setattr(subprocess, 'run', fake_run)
-
-    import os
-    orig_unlink = os.unlink
-    def bad_unlink(path):
-        raise OSError('unlink fail')
-    monkeypatch.setattr(os, 'unlink', bad_unlink)
-
-    out = s.extract_video_frame('video.mp4', timestamp=1.0)
-    assert out == b'jpeg-ok'
-
-    monkeypatch.setattr(os, 'unlink', orig_unlink)
+    assert s.transcode_mkv_to_mp4(name) == (b'mp4:mkv-data', expected)
 
 
 def test_upload_fileobj_propagates_filenotfound_from_client():

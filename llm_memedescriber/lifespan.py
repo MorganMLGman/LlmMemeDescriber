@@ -21,7 +21,7 @@ from .preview_helpers import cleanup_orphaned_cache, get_cache_path, restore_pre
 from .routes.deps import get_settings
 from .search import rebuild_index
 from .ssl_helpers import validate_certificate_files
-from .storage import initialize_gpu_detection
+from .media_tools import initialize_gpu_detection
 from .storage_helpers import compute_and_persist_phash
 from .storage_workers import build_storage
 
