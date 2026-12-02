@@ -1,39 +1,49 @@
-"""The custom prompt saved through the API must reach Gemini."""
+"""The prompt saved through the API (kept in the database) must reach Gemini."""
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy.exc import OperationalError
+from sqlmodel import Session
 
 from llm_memedescriber import prompt
 from llm_memedescriber.main import App
+from llm_memedescriber.models import AppSetting
+from tests._helpers import make_meme
+
+DEFAULT = prompt.DEFAULT_PROMPT_PATH.read_text(encoding="utf-8")
 
 
-@pytest.fixture
-def custom_path(tmp_path, monkeypatch):
-    path = tmp_path / "prompt.txt"
-    monkeypatch.setattr(prompt, "CUSTOM_PROMPT_PATH", str(path))
-    return path
+def test_without_a_saved_prompt_the_default_shipped_with_the_image_is_used(db_engine):
+    assert prompt.load_prompt(db_engine) == (DEFAULT, "default")
 
 
-def test_default_prompt_when_no_custom_file(custom_path):
-    text, source = prompt.load_prompt()
-    assert source == "default"
-    assert text == prompt.DEFAULT_PROMPT_PATH.read_text(encoding="utf-8")
+def test_a_saved_prompt_wins(db_engine):
+    prompt.save_custom_prompt(db_engine, "my prompt")
+
+    assert prompt.load_prompt(db_engine) == ("my prompt", "custom")
 
 
-def test_custom_prompt_wins(custom_path):
-    custom_path.write_text("my prompt", encoding="utf-8")
-    assert prompt.load_prompt() == ("my prompt", "custom")
+def test_saving_again_replaces_the_prompt(db_engine):
+    prompt.save_custom_prompt(db_engine, "first")
+    prompt.save_custom_prompt(db_engine, "second")
+
+    assert prompt.load_prompt(db_engine) == ("second", "custom")
+    with Session(db_engine) as session:
+        assert session.get(AppSetting, prompt.PROMPT_KEY).value == "second"
 
 
-@pytest.mark.parametrize("content", ["", "  \n\t"])
-def test_blank_custom_prompt_falls_back_to_default(custom_path, content):
-    custom_path.write_text(content, encoding="utf-8")
-    assert prompt.load_prompt()[1] == "default"
+def test_a_blank_saved_prompt_falls_back_to_the_default(db_engine):
+    prompt.save_custom_prompt(db_engine, "  \n ")
+
+    assert prompt.load_prompt(db_engine)[1] == "default"
 
 
-def test_unreadable_custom_prompt_falls_back_to_default(custom_path):
-    custom_path.mkdir()  # reading a directory raises OSError
-    assert prompt.load_prompt()[1] == "default"
+def test_an_unreadable_database_falls_back_to_the_default(monkeypatch, db_engine):
+    def broken(engine):
+        raise OperationalError("SELECT", {}, Exception("connection lost"))
+    monkeypatch.setattr(prompt, "session_scope", broken)
+
+    assert prompt.load_prompt(db_engine) == (DEFAULT, "default")
 
 
 class _Models:
@@ -45,44 +55,30 @@ class _Models:
         return SimpleNamespace(content='{"kategoria": "k", "opis": "o", "keywordy": "a", "tekst": "t"}')
 
 
-def _describe(custom_path, text):
+@pytest.fixture
+def describe(make_engine, store):
+    """`describe(text)` -> the prompt the worker sent to Gemini after `text` was saved as the custom prompt (None: not saved)."""
+    engine = make_engine()
+    meme = make_meme("a.png")
+    meme_id = meme.id  # read now: committing expires the instance
+    store.put(meme.storage_key, b"\x89PNG")
+    with Session(engine) as session:
+        session.add(meme)
+        session.commit()
     models = _Models()
-    storage = SimpleNamespace(download_file=lambda name: b"\x89PNG")
-    app = App(settings=SimpleNamespace(google_genai_model="m"), storage=storage,
-              genai_client=SimpleNamespace(models=models), engine=None)
+    app = App(settings=SimpleNamespace(google_genai_model="m"), store=store,
+              genai_client=SimpleNamespace(models=models), engine=engine)
     app._update_meme_attempt = lambda *a, **k: None
-    if text is not None:
-        custom_path.write_text(text, encoding="utf-8")
-    assert app.generate_description("a.png")["opis"] == "o"
-    return models.contents[1]
+
+    def run(text):
+        if text is not None:
+            prompt.save_custom_prompt(engine, text)
+        assert app.generate_description(meme_id)["opis"] == "o"
+        return models.contents[1]
+    return run
 
 
-def test_worker_sends_custom_prompt_and_picks_up_edits(custom_path):
-    assert _describe(custom_path, None) == prompt.DEFAULT_PROMPT_PATH.read_text(encoding="utf-8").strip()
-    assert _describe(custom_path, "first") == "first"
-    assert _describe(custom_path, "second") == "second"
-
-
-def test_save_is_atomic_and_leaves_no_temp_files(custom_path):
-    custom_path.write_text("old", encoding="utf-8")
-
-    prompt.save_custom_prompt("new text")
-
-    assert custom_path.read_text(encoding="utf-8") == "new text"
-    assert [p.name for p in custom_path.parent.iterdir()] == ["prompt.txt"]
-
-
-def test_failed_save_keeps_old_prompt_and_cleans_up(custom_path, monkeypatch):
-    custom_path.write_text("old", encoding="utf-8")
-    monkeypatch.setattr(prompt.os, "replace", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
-
-    with pytest.raises(OSError):
-        prompt.save_custom_prompt("new text")
-
-    assert custom_path.read_text(encoding="utf-8") == "old"
-    assert [p.name for p in custom_path.parent.iterdir()] == ["prompt.txt"]
-
-
-def test_non_utf8_custom_prompt_falls_back_to_default(custom_path):
-    custom_path.write_bytes(b"\xff\xfe\x00bad")
-    assert prompt.load_prompt()[1] == "default"
+def test_worker_sends_custom_prompt_and_picks_up_edits(describe):
+    assert describe(None) == DEFAULT.strip()
+    assert describe("first") == "first"
+    assert describe("second") == "second"

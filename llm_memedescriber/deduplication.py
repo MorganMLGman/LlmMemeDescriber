@@ -3,17 +3,21 @@
 import logging
 import datetime
 from io import BytesIO
-from typing import List, Dict, Optional, Set, FrozenSet
+from typing import List, Optional, Set, FrozenSet
 
 import imagehash
 from PIL import Image
+from sqlalchemy import delete
 from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session, select
 
-from .constants import DUPLICATE_THRESHOLD
+from . import media_tools
+from .constants import DUPLICATE_THRESHOLD, VIDEO_FRAME_TIMESTAMP
+from .db_helpers import lock_meme, session_scope
 from .models import Meme, Duplicate, DuplicateGroup, MemeDuplicateGroup
+from .layout import delete_meme_files
+from .object_store import ObjectStore, StorageError
 from .search import add_meme_to_index, remove_memes_from_index
-from .storage import WebDavStorage
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +59,31 @@ def calculate_phash(data: bytes) -> Optional[str]:
         return None
 
 
+def compute_and_persist_phash(engine, store: ObjectStore, meme_id: str) -> Optional[str]:
+    """(Re)compute the perceptual hash of a stored meme and save it; None when the meme or its file is unusable."""
+    with session_scope(engine) as session:
+        meme = session.get(Meme, meme_id)
+        if meme is None:
+            return None
+        key, content_type, filename = meme.storage_key, meme.content_type, meme.filename
+    try:
+        phash = phash_of(store.get(key), content_type.startswith("video/"), label=filename)
+    except OSError as exc:
+        logger.warning("Could not read %s to hash it: %s", meme_id, exc)
+        return None
+    if phash is None:
+        return None
+    with session_scope(engine) as session:
+        meme = session.get(Meme, meme_id)
+        if meme is None:
+            return None
+        meme.phash = phash
+        meme.updated_at = datetime.datetime.now(datetime.timezone.utc)
+        session.add(meme)
+        session.commit()
+    return phash
+
+
 def hamming_distance(hash1: str, hash2: str) -> int:
     """Calculate Hamming distance between two hash strings (hex format)."""
 
@@ -81,128 +110,97 @@ def hamming_distance(hash1: str, hash2: str) -> int:
         return 999
 
 
+def phash_of(data: bytes, video: bool, label: str = "media") -> Optional[str]:
+    """Perceptual hash of an image, or of one frame of a video; None when nothing can be decoded from `data`."""
+    if video:
+        try:
+            data = media_tools.extract_video_frame(data, VIDEO_FRAME_TIMESTAMP, label=label)
+        except IOError as exc:
+            logger.debug("Could not extract a frame from %s: %s", label, exc)
+            return None
+    return calculate_phash(data)
+
+
 def find_duplicate_groups(session: Session) -> List[List[Meme]]:
     """Find groups of duplicate memes based on perceptual hash."""
     memes = session.exec(
-        select(Meme).where(Meme.phash.isnot(None))
+        select(Meme).where(Meme.phash.isnot(None)).order_by(Meme.created_at, Meme.id)
     ).all()
-    
-    # Load pairwise exceptions (duplicates table entries marked as false_positive)
+
+    # Pairs the user marked as "not duplicates"
     exceptions: Set[FrozenSet[str]] = set()
     try:
-        dup_rows = session.exec(select(Duplicate).where(Duplicate.is_false_positive == True)).all()
-        for d in dup_rows:
-            if d.filename_a and d.filename_b:
-                exceptions.add(frozenset({d.filename_a, d.filename_b}))
+        for pair in session.exec(select(Duplicate).where(Duplicate.is_false_positive == True)).all():
+            exceptions.add(frozenset({pair.meme_a, pair.meme_b}))
     except SQLAlchemyError:
         logger.debug("Failed to load Duplicate exceptions table")
-    
-    logger.debug(f"find_duplicate_groups: Loaded {len(memes)} memes with phash")
-    
-    if not memes:
-        logger.warning("find_duplicate_groups: No memes with phash found")
-        return []
-    
-    groups: Dict[int, List[Meme]] = {}
+
+    logger.debug("find_duplicate_groups: Loaded %d memes with phash", len(memes))
+
+    groups: List[List[Meme]] = []
     assigned = set()
-    group_counter = 0
-    
-    if memes:
-        logger.debug(f"First meme phash: {memes[0].phash}, filename: {memes[0].filename}")
-        if len(memes) > 1:
-            logger.debug(f"Second meme phash: {memes[1].phash}, filename: {memes[1].filename}")
-    
     for i, meme1 in enumerate(memes):
         if i in assigned:
             continue
-        
+
         group = [meme1]
         assigned.add(i)
-        
         for j, meme2 in enumerate(memes[i + 1:], start=i + 1):
             if j in assigned:
                 continue
-            pair_key = frozenset({meme1.filename, meme2.filename})
-            pair_key = frozenset({meme1.filename, meme2.filename})
-            if pair_key in exceptions:
-                logger.debug(f"Skipping pair due to user exception: {meme1.filename} <-> {meme2.filename}")
+            if frozenset({meme1.id, meme2.id}) in exceptions:
+                logger.debug("Skipping pair due to user exception: %s <-> %s", meme1.id, meme2.id)
                 continue
-
             distance = hamming_distance(meme1.phash, meme2.phash)
             if distance <= DUPLICATE_THRESHOLD:
-                logger.debug(f"Found duplicate: {meme1.filename} <-> {meme2.filename} (distance: {distance})")
                 group.append(meme2)
                 assigned.add(j)
-        
-        if len(group) > 1:
-            logger.debug(f"Group {group_counter}: {len(group)} memes (distance threshold: {DUPLICATE_THRESHOLD})")
-            for meme in group:
-                logger.debug(f"  - {meme.filename}")
-            groups[group_counter] = group
-            group_counter += 1
-    
-    logger.debug(f"find_duplicate_groups: Found {len(groups)} groups total")
-    return list(groups.values())
 
+        if len(group) > 1:
+            groups.append(group)
+
+    logger.debug("find_duplicate_groups: Found %d groups total", len(groups))
+    return groups
 
 
 def rebuild_duplicate_groups(session: Session) -> List[List[Meme]]:
     """Replace the persisted duplicate groups with a fresh analysis; returns the groups (primary first)."""
-    try:
-        for link in session.exec(select(MemeDuplicateGroup)).all():
-            session.delete(link)
-        for group in session.exec(select(DuplicateGroup)).all():
-            session.delete(group)
-        session.commit()
-    except SQLAlchemyError:
-        session.rollback()
-        logger.debug("No previous duplicate groups to clear or failed to clear")
+    session.execute(delete(DuplicateGroup))  # its links go with it
+    session.commit()
 
     groups = [g for g in find_duplicate_groups(session) if g]
     for group in groups:
         db_group = DuplicateGroup()
         session.add(db_group)
-        session.commit()
-        session.refresh(db_group)
+        session.flush()  # the group gets its id
         for meme in group:
-            session.add(MemeDuplicateGroup(group_id=db_group.id, filename=meme.filename))
+            session.add(MemeDuplicateGroup(group_id=db_group.id, meme_id=meme.id))
     session.commit()
     return groups
 
 
-def mark_false_positive(session: Session, filename: str) -> bool:
+def mark_false_positive(session: Session, meme_id: str) -> bool:
     """Mark a meme as false positive (not a duplicate despite similar hash)."""
-    meme = session.exec(select(Meme).where(Meme.filename == filename)).first()
+    meme = session.get(Meme, meme_id)
     if not meme:
         return False
 
     meme.is_false_positive = True
     meme.updated_at = datetime.datetime.now(datetime.timezone.utc)
     session.add(meme)
-    try:
-        links = session.exec(select(MemeDuplicateGroup).where(MemeDuplicateGroup.filename == filename)).all()
-        for l in links:
-            session.delete(l)
-    except SQLAlchemyError:
-        logger.debug("Failed to remove meme-group links for false-positive marking")
-
+    session.execute(delete(MemeDuplicateGroup).where(MemeDuplicateGroup.meme_id == meme_id))
     session.commit()
-    logger.info("Marked %s as false positive and cleared group links", filename)
+    logger.info("Marked %s as false positive and cleared group links", meme_id)
     return True
 
 
-def add_pair_exception(session: Session, filename_a: str, filename_b: str) -> Duplicate:
-    """Create or return a Duplicate record marking the pair as false positive."""
-    # Normalize order to keep duplicates unique regardless of order
-    a = filename_a
-    b = filename_b
-    # Check existing in either order
-    existing = session.exec(
-        select(Duplicate).where(
-            ((Duplicate.filename_a == a) & (Duplicate.filename_b == b)) |
-            ((Duplicate.filename_a == b) & (Duplicate.filename_b == a))
-        )
-    ).first()
+def _pair_filter(a: str, b: str):
+    return ((Duplicate.meme_a == a) & (Duplicate.meme_b == b)) | ((Duplicate.meme_a == b) & (Duplicate.meme_b == a))
+
+
+def add_pair_exception(session: Session, meme_a: str, meme_b: str) -> Duplicate:
+    """Create or return a Duplicate record marking the pair as false positive (either order finds the same row)."""
+    existing = session.exec(select(Duplicate).where(_pair_filter(meme_a, meme_b))).first()
     if existing:
         if not existing.is_false_positive:
             existing.is_false_positive = True
@@ -210,22 +208,15 @@ def add_pair_exception(session: Session, filename_a: str, filename_b: str) -> Du
             session.commit()
         return existing
 
-    dup = Duplicate(filename_a=a, filename_b=b, is_false_positive=True)
+    dup = Duplicate(meme_a=meme_a, meme_b=meme_b, is_false_positive=True)
     session.add(dup)
     session.commit()
     session.refresh(dup)
     return dup
 
 
-def remove_pair_exception(session: Session, filename_a: str, filename_b: str) -> bool:
-    a = filename_a
-    b = filename_b
-    existing = session.exec(
-        select(Duplicate).where(
-            ((Duplicate.filename_a == a) & (Duplicate.filename_b == b)) |
-            ((Duplicate.filename_a == b) & (Duplicate.filename_b == a))
-        )
-    ).first()
+def remove_pair_exception(session: Session, meme_a: str, meme_b: str) -> bool:
+    existing = session.exec(select(Duplicate).where(_pair_filter(meme_a, meme_b))).first()
     if not existing:
         return False
     session.delete(existing)
@@ -239,43 +230,47 @@ def list_pair_exceptions(session: Session) -> List[Duplicate]:
 
 def merge_duplicates(
     session: Session,
-    storage: WebDavStorage,
-    primary_filename: str,
-    duplicate_filenames: List[str],
+    store: ObjectStore,
+    primary_id: str,
+    duplicate_ids: List[str],
     merge_metadata: bool = True,
     metadata_sources: Optional[List[str]] = None
-) -> bool:
-    """Merge duplicate memes, keeping primary and deleting others.
-    
-    Metadata from duplicate memes is merged into primary if merge_metadata=True.
-    
-    Args:
-        session: Database session
-        storage: WebDAV storage for deleting files
-        primary_filename: The meme to keep
-        duplicate_filenames: List of memes to delete
-        merge_metadata: If True, merge keywords/description from duplicates
-    
-    Returns:
-        True if merge succeeded
+) -> int:
+    """Merge duplicate memes, keeping the primary and deleting the others (rows and files).
+
+    With `merge_metadata`, keywords and descriptions of the duplicates (only those in `metadata_sources` when
+    given) are merged into the primary. The primary is never deleted, even if it is listed among the duplicates.
+    Returns how many memes were deleted: 0 when nothing was merged (unknown primary, no listed duplicate exists).
+    Files go before the rows, under the memes' locks. A duplicate whose files cannot be deleted is left as it was
+    (and contributes no metadata); after the others are done a StorageError names it and the call can be repeated.
+    Database errors propagate.
     """
     try:
-        primary = session.exec(
-            select(Meme).where(Meme.filename == primary_filename)
-        ).first()
-        
+        for locked_id in sorted({primary_id, *duplicate_ids}):  # held until the commit below; sorted: no deadlocks
+            lock_meme(session, locked_id)
+        primary = session.get(Meme, primary_id)
         if not primary:
-            logger.error("Primary meme %s not found", primary_filename)
-            return False
-        
+            logger.error("Primary meme %s not found", primary_id)
+            return 0
+
         duplicates = session.exec(
-            select(Meme).where(Meme.filename.in_(duplicate_filenames))
+            select(Meme).where(Meme.id.in_([i for i in duplicate_ids if i != primary_id]))
         ).all()
-        
         if not duplicates:
             logger.warning("No duplicate memes found for merge")
-            return False
-        
+            return 0
+
+        # Files first, per duplicate: one whose files cannot be deleted stays untouched (row and metadata) and can be
+        # retried, while the others are merged and removed as asked.
+        deleted, failed = [], []
+        for dup in duplicates:
+            try:
+                delete_meme_files(store, dup.id, dup.storage_key)
+                deleted.append(dup)
+            except OSError as e:
+                logger.error("Failed to delete the files of %s: %s", dup.id, e)
+                failed.append(dup.id)
+
         if merge_metadata:
             all_keywords = set()
             all_descriptions = []
@@ -283,14 +278,10 @@ def merge_duplicates(
             if primary.keywords:
                 all_keywords.update(k.strip() for k in primary.keywords.split(','))
 
-            # If metadata_sources provided, only merge from those filenames
             sources_set = set(metadata_sources) if metadata_sources else None
-
-            for dup in duplicates:
-                # Skip merging metadata from duplicates not in metadata_sources when provided
-                if sources_set is not None and dup.filename not in sources_set:
+            for dup in deleted:
+                if sources_set is not None and dup.id not in sources_set:
                     continue
-
                 if dup.keywords:
                     all_keywords.update(k.strip() for k in dup.keywords.split(','))
                 if dup.description and dup.description not in all_descriptions:
@@ -298,57 +289,33 @@ def merge_duplicates(
 
             if all_keywords:
                 primary.keywords = ', '.join(sorted(all_keywords))
-
             if all_descriptions:
                 if primary.description:
                     primary.description = primary.description + '\n---\n' + '\n---\n'.join(all_descriptions)
                 else:
                     primary.description = all_descriptions[0]
-        
         session.add(primary)
-        # Remove group links for duplicates
-        try:
-            links = session.exec(select(MemeDuplicateGroup).where(MemeDuplicateGroup.filename.in_(duplicate_filenames))).all()
-            for l in links:
-                session.delete(l)
-        except SQLAlchemyError:
-            logger.debug("Failed to remove meme-group links for duplicates")
 
-        # Delete duplicate Meme records and files
-        deleted_ids = [dup.id for dup in duplicates]
-        for dup in duplicates:
-            try:
-                storage.delete_file(dup.filename)
-                logger.info("Deleted file %s from storage", dup.filename)
-            except OSError as e:  # the storage layer wraps every WebDAV failure in IOError
-                logger.warning("Failed to delete %s from storage: %s", dup.filename, e)
-
-            try:
-                session.delete(dup)
-            except SQLAlchemyError:
-                logger.exception("Failed to delete meme record %s", dup.filename)
-
-        session.commit()
+        deleted_ids = [dup.id for dup in deleted]
+        for dup in deleted:
+            session.delete(dup)  # its group links, pairs and share tokens go with it
+        session.commit()  # releases the locks: nothing could re-create these memes while their files were being removed
         remove_memes_from_index(deleted_ids)
         add_meme_to_index(primary)  # its keywords/description may have been merged
 
-        # Cleanup: remove any duplicate groups that now have <=1 members
-        try:
-            groups = session.exec(select(DuplicateGroup)).all()
-            for g in groups:
-                remaining = session.exec(select(MemeDuplicateGroup).where(MemeDuplicateGroup.group_id == g.id)).all()
-                if len(remaining) <= 1:
-                    # delete remaining links and the group
-                    for r in remaining:
-                        session.delete(r)
-                    session.delete(g)
-            session.commit()
-        except SQLAlchemyError:
-            logger.debug("Failed to cleanup duplicate groups after merge")
-        logger.info("Merged %d duplicates into %s", len(duplicates), primary_filename)
-        return True
-        
-    except Exception as e:
-        logger.exception("Failed to merge duplicates: %s", e)
+        # A group left with fewer than two members is no group
+        for group in session.exec(select(DuplicateGroup)).all():
+            members = session.exec(select(MemeDuplicateGroup).where(MemeDuplicateGroup.group_id == group.id)).all()
+            if len(members) <= 1:
+                session.delete(group)
+        session.commit()
+
+        logger.info("Merged %d duplicates into %s", len(deleted), primary_id)
+        if failed:
+            raise StorageError(f"Merged {len(deleted)} of {len(deleted) + len(failed)} duplicates; "
+                               f"the files of {', '.join(failed)} could not be deleted, try again")
+        return len(deleted)
+
+    except Exception:
         session.rollback()
-        return False
+        raise

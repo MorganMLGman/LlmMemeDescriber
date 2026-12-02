@@ -3,7 +3,7 @@ import urllib.parse
 import pytest
 
 from llm_memedescriber.constants import (
-    _get_extension,
+    get_extension,
     is_supported,
     is_image,
     is_video,
@@ -23,8 +23,8 @@ from llm_memedescriber.constants import (
     ("noext", ""),
     (".hiddenfile", ""),
 ])
-def test_get_extension(fname, ext):
-    assert _get_extension(fname) == ext
+def testget_extension(fname, ext):
+    assert get_extension(fname) == ext
 
 
 @pytest.mark.parametrize("fname,expected", [

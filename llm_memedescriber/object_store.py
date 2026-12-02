@@ -335,3 +335,14 @@ class S3ObjectStore(ObjectStore):
             self.client.head_bucket(Bucket=self.bucket)
         except (ClientError, BotoCoreError) as exc:
             raise StorageError(f"S3 bucket {self.bucket!r} is not reachable: {exc}") from exc
+
+
+def build_object_store(settings) -> ObjectStore:
+    """The store the settings ask for (STORAGE_BACKEND=local|s3)."""
+    if settings.storage_backend == "s3":
+        def secret(value):
+            return value.get_secret_value() if value else None
+        return S3ObjectStore(settings.s3_bucket, prefix=settings.s3_prefix, endpoint_url=settings.s3_endpoint_url,
+                             region=settings.s3_region, access_key_id=secret(settings.s3_access_key_id),
+                             secret_access_key=secret(settings.s3_secret_access_key))
+    return LocalObjectStore(settings.media_dir)

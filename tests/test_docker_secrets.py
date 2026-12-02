@@ -110,7 +110,7 @@ def test_both_upper_and_lower_present_prefers_upper(monkeypatch):
 
 def test_multiple_fields_read_from_secrets(monkeypatch):
     key_path = "/run/secrets/google_genai_api_key"
-    pass_path = "/run/secrets/webdav_password"
+    pass_path = "/run/secrets/s3_secret_access_key"
 
     def isfile(p):
         norm = os.path.normpath(p)
@@ -127,13 +127,13 @@ def test_multiple_fields_read_from_secrets(monkeypatch):
     monkeypatch.setattr(os.path, "isfile", isfile)
     monkeypatch.setattr(builtins, "open", fake_open)
 
-    s = Settings(public_mode=True, google_genai_api_key="env-value", webdav_password="env-pass")
+    s = Settings(public_mode=True, google_genai_api_key="env-value", s3_secret_access_key="env-pass")
     assert s.google_genai_api_key.get_secret_value() == "KEY-SECRET"
-    assert s.webdav_password.get_secret_value() == "PASS-SECRET"
+    assert s.s3_secret_access_key.get_secret_value() == "PASS-SECRET"
 
 
 def test_no_secret_and_env_none_results_in_none(monkeypatch):
     monkeypatch.setattr(os.path, "isfile", lambda p: False)
     s = Settings(public_mode=True)
-    assert s.webdav_password is None
+    assert s.s3_secret_access_key is None
     assert s.google_genai_api_key is None

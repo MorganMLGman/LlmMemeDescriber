@@ -21,8 +21,8 @@ def share_token_digest(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def verify_share_token_db(token: str, filename: str, engine) -> bool:
-    """Whether `token` is a live share token for `filename`; counts the use.
+def verify_share_token_db(token: str, meme_id: str, engine) -> bool:
+    """Whether `token` is a live share token for the meme `meme_id`; counts the use.
 
     Found by digest in one indexed query. Only links issued before the digest column existed
     (token_digest IS NULL, at most 24 h old) fall back to Argon2, and get their digest backfilled.
@@ -31,7 +31,7 @@ def verify_share_token_db(token: str, filename: str, engine) -> bool:
     try:
         with session_scope(engine) as session:
             now = datetime.now(timezone.utc)
-            live = (FileShareToken.filename == filename, FileShareToken.expires_at > now)
+            live = (FileShareToken.meme_id == meme_id, FileShareToken.expires_at > now)
 
             match = session.exec(select(FileShareToken).where(*live, FileShareToken.token_digest == digest)).first()
             if match is None:

@@ -8,8 +8,12 @@ services:
     
     # Volume mounts
     volumes:
-      # Main data directory for caching and database
+      # Optional scratch space: the search index (rebuilt from the database at every start) and a generated
+      # self-signed certificate. Drop this mount and the container still runs; it just keeps nothing.
       - ./data:/data
+      # The media library (STORAGE_BACKEND=local). Drop new files into ./media/inbox/ and the next sync picks them up.
+      # Not needed with STORAGE_BACKEND=s3.
+      - ./media:/media
 
     # GPU device passthrough (Intel iGPU)
     devices:
@@ -29,14 +33,17 @@ services:
       # To keep the password out of the environment, mount the whole URL as the Docker secret `database_url` instead.
       DATABASE_URL: "postgresql://memes:${POSTGRES_PASSWORD}@postgres:5432/memes"
 
-      # === WebDAV Configuration (REQUIRED for remote storage) ===
-      # Base URL of WebDAV server (with full path to collection)
-      WEBDAV_URL: "https://example.com/remote.php/dav/files/user"
-      # Path within WebDAV to scan for images
-      WEBDAV_PATH: "/Path/To/Images"
-      # Note: WEBDAV_USERNAME and WEBDAV_PASSWORD are provided via secrets
-      # WEBDAV_USERNAME: "<your_username_here>" # if not using secrets
-      # WEBDAV_PASSWORD: "<your_password_here>" # if not using secrets
+      # === Media storage: a directory (default) or an S3 bucket ===
+      # STORAGE_BACKEND: "local"   # or "s3"
+      # local: the directory the volume above is mounted at
+      # MEDIA_DIR: "/media"
+      # s3: any S3-compatible service. Leave S3_ENDPOINT_URL unset for AWS.
+      # S3_BUCKET: "memes"
+      # S3_PREFIX: ""              # optional folder inside the bucket
+      # S3_ENDPOINT_URL: "https://minio.example.com"
+      # S3_REGION: "us-east-1"
+      # S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY: set them here or as Docker secrets (below);
+      # when both are unset the default AWS credential chain applies (environment, instance role...).
       
       # ========== OPTIONAL VARIABLES (with defaults) ==========
       
@@ -69,7 +76,7 @@ services:
       
       # === Processing Configuration ===
       # Interval between sync/processing runs (e.g., 15min, 1h, 30s)
-      # The service scans WebDAV for new/removed files and generates descriptions at this interval
+      # At this interval the service ingests the inbox, drops memes whose file is gone and generates descriptions
       # Default: 15min
       RUN_INTERVAL: "15min"
       # Maximum attempts to generate description for a meme
@@ -90,10 +97,11 @@ services:
       # REDIS_PASSWORD: "<your_redis_password>"
       
       # === Advanced Configuration (all optional; the values shown are the defaults) ===
-      # Threads in the WebDAV worker pool
-      # STORAGE_WORKERS: "6"
-      # How many storage/ffmpeg calls may run at the same time
-      # STORAGE_CONCURRENCY: "2"
+      # An inbox file modified less than this many seconds ago is left for the next sync (it may still be
+      # being copied in). Raise it when you copy large files into the inbox by hand.
+      # INBOX_SETTLE_SECONDS: "15"
+      # Largest single upload through POST /memes, in bytes (default 100 MiB)
+      # MAX_UPLOAD_BYTES: "104857600"
       # Parallel thumbnails during startup pre-generation
       # PREVIEW_WORKERS: "8"
       # Per sync cycle: maximum new files added and maximum descriptions generated.
@@ -103,8 +111,9 @@ services:
     # Docker Secrets (for sensitive data)
     secrets:
       - google_genai_api_key
-      - webdav_username
-      - webdav_password
+      # With STORAGE_BACKEND=s3 and explicit credentials:
+      # - s3_access_key_id
+      # - s3_secret_access_key
       # Optional: SSL certificate secrets (for production deployments)
       # Uncomment if providing your own certificates:
       # - ssl_cert_file
@@ -184,11 +193,10 @@ secrets:
   google_genai_api_key:
     file: ./secrets/google_genai_api_key
   
-  webdav_username:
-    file: ./secrets/webdav_username
-  
-  webdav_password:
-    file: ./secrets/webdav_password
+  # s3_access_key_id:
+  #   file: ./secrets/s3_access_key_id
+  # s3_secret_access_key:
+  #   file: ./secrets/s3_secret_access_key
   
   # Optional: SSL certificate secrets for production deployments
   # If using your own certificates, uncomment and update paths:

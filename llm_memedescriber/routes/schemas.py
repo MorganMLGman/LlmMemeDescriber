@@ -1,7 +1,10 @@
 """Request/response models used by the routers."""
-from typing import List, Optional
+from typing import Annotated, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
+
+# The id of a meme: the lowercase hex SHA-256 of its file.
+MemeId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 
 
 class UpdateMemeRequest(BaseModel):
@@ -13,6 +16,7 @@ class UpdateMemeRequest(BaseModel):
 
 class DuplicateInfo(BaseModel):
     """Information about a single duplicate."""
+    id: str
     filename: str
     similarity: int  # hamming distance (0-64)
     preview_url: Optional[str] = None
@@ -26,10 +30,10 @@ class DuplicateGroup(BaseModel):
 
 class MergeDuplicatesRequest(BaseModel):
     """Request to merge duplicate memes."""
-    primary_filename: str
-    duplicate_filenames: List[str]
+    primary_id: MemeId
+    duplicate_ids: List[MemeId]
     merge_metadata: bool = True
-    metadata_sources: Optional[List[str]] = None
+    metadata_sources: Optional[List[MemeId]] = None
 
 
 class BasicAuthLoginRequest(BaseModel):
@@ -39,8 +43,8 @@ class BasicAuthLoginRequest(BaseModel):
 
 
 class PairDTO(BaseModel):
-    filename_a: str
-    filename_b: str
+    meme_a: MemeId
+    meme_b: MemeId
 
 
 class TokenGenerateRequest(BaseModel):

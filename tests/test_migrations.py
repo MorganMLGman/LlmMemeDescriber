@@ -127,3 +127,25 @@ def test_alembic_command_line_accepts_a_bare_postgresql_url_from_the_environment
     command.upgrade(cfg, "head")
 
     assert TABLES <= _tables(url)
+
+
+def test_instances_starting_together_take_turns_migrating(make_database):
+    import threading
+    url = make_database(migrated=False)
+    errors = []
+
+    def migrate():
+        try:
+            run_migrations(url)
+        except Exception as exc:  # pragma: no cover - the failure is what the test reports
+            errors.append(exc)
+
+    threads = [threading.Thread(target=migrate) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+
+    assert errors == []
+    assert TABLES <= _tables(url)
+    assert _scalar(url, "SELECT version_num FROM alembic_version") == HEAD

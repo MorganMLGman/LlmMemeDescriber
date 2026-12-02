@@ -25,13 +25,13 @@ def test_max_generation_attempts_string_is_int():
     assert s.max_generation_attempts == 5
 
 
-def test_webdav_secrets_prefer_secret_over_env(monkeypatch):
-    secret_path = "/run/secrets/webdav_password"
+def test_storage_secrets_prefer_secret_over_env(monkeypatch):
+    secret_path = "/run/secrets/s3_secret_access_key"
     monkeypatch.setattr(os.path, "isfile", lambda p: os.path.normpath(p) == os.path.normpath(secret_path))
     monkeypatch.setattr(builtins, "open", make_fake_open(secret_path, "super-secret\n"))
 
-    s = Settings(public_mode=True, webdav_password="env-pass")
-    assert s.webdav_password.get_secret_value() == "super-secret"
+    s = Settings(public_mode=True, s3_secret_access_key="env-pass")
+    assert s.s3_secret_access_key.get_secret_value() == "super-secret"
 
 
 def test_load_settings_exits_on_validation_error(monkeypatch, caplog_set_level, caplog):
@@ -127,8 +127,8 @@ def test_upper_secret_empty_prefers_lower(monkeypatch):
 
 def test_env_empty_string_preserved(monkeypatch):
     monkeypatch.setattr(os.path, "isfile", lambda p: False)
-    s = Settings(public_mode=True, webdav_password="")
-    assert s.webdav_password.get_secret_value() == ""
+    s = Settings(public_mode=True, s3_secret_access_key="")
+    assert s.s3_secret_access_key.get_secret_value() == ""
 
 
 def test_config_raises_when_run_interval_none(monkeypatch):
@@ -150,20 +150,20 @@ def test_local_iso_formatter_uses_timezone():
 
 def test_throughput_knobs_have_defaults():
     s = Settings(public_mode=True)
-    assert (s.storage_workers, s.storage_concurrency, s.preview_workers, s.sync_max_records) == (6, 2, 8, None)
+    assert (s.preview_workers, s.sync_max_records) == (8, None)
 
 
 def test_throughput_knobs_are_read_from_the_environment(monkeypatch):
     monkeypatch.setenv("PUBLIC_MODE", "true")
-    for key, value in {"STORAGE_WORKERS": "3", "STORAGE_CONCURRENCY": "1", "PREVIEW_WORKERS": "2", "SYNC_MAX_RECORDS": "500"}.items():
+    for key, value in {"PREVIEW_WORKERS": "2", "SYNC_MAX_RECORDS": "500"}.items():
         monkeypatch.setenv(key, value)
 
     s = Settings()
 
-    assert (s.storage_workers, s.storage_concurrency, s.preview_workers, s.sync_max_records) == (3, 1, 2, 500)
+    assert (s.preview_workers, s.sync_max_records) == (2, 500)
 
 
-@pytest.mark.parametrize("field", ["storage_workers", "storage_concurrency", "preview_workers"])
+@pytest.mark.parametrize("field", ["preview_workers"])
 @pytest.mark.parametrize("value", [0, -1, True, 2.5, "abc"])
 def test_worker_knobs_reject_invalid_values(field, value):
     with pytest.raises(ValidationError):
@@ -180,7 +180,7 @@ def test_sync_max_records_zero_means_no_limit():
     assert Settings(public_mode=True, sync_max_records=0).sync_max_records is None
 
 
-@pytest.mark.parametrize("field,default", [("STORAGE_WORKERS", 6), ("STORAGE_CONCURRENCY", 2), ("PREVIEW_WORKERS", 8)])
+@pytest.mark.parametrize("field,default", [("PREVIEW_WORKERS", 8)])
 def test_empty_worker_env_var_falls_back_to_default(monkeypatch, field, default):
     monkeypatch.setenv("PUBLIC_MODE", "true")
     monkeypatch.setenv(field, "")

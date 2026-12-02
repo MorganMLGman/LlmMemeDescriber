@@ -5,8 +5,9 @@ from whoosh.filedb.filestore import FileStorage
 import pytest
 
 from llm_memedescriber import search
-from llm_memedescriber.models import Meme
 from contextlib import nullcontext
+
+from tests._helpers import make_meme, meme_id
 
 
 @pytest.fixture(autouse=True)
@@ -60,8 +61,8 @@ def test_rebuild_index_indexes_memes(tmp_path, db_session):
         shutil.rmtree(idx)
     os.makedirs(idx, exist_ok=True)
 
-    memes = [Meme(filename='f1.png', description='findme one', status='filled'),
-             Meme(filename='f2.png', description='other', status='filled')]
+    memes = [make_meme('f1.png', description='findme one', status='filled'),
+             make_meme('f2.png', description='other', status='filled')]
 
     import llm_memedescriber.search as s_mod
     s_mod.INDEX_DIR = str(idx)
@@ -106,7 +107,7 @@ def test_search_memes_parse_error_fallback(tmp_path, monkeypatch, db_session):
     idx = tmp_path / 'whooshidx'
     monkeypatch.setattr(search, 'INDEX_DIR', str(idx))
 
-    memes = [Meme(filename='f1.png', description='alpha beta', status='filled')]
+    memes = [make_meme('f1.png', description='alpha beta', status='filled')]
     import llm_memedescriber.search as s_mod
     s_mod.INDEX_DIR = str(idx)
 
@@ -147,15 +148,15 @@ def test_add_and_remove_meme_to_index(tmp_path):
     idx = tmp_path / 'whooshidx'
     search.INDEX_DIR = str(idx)
 
-    meme = Meme(id=1234, filename='x.png', description='desc', status='filled')
+    meme = make_meme('x.png', description='desc', status='filled')
     search.add_meme_to_index(meme)
 
     res = search.search_memes('desc')
-    assert any(r['filename'] == 'x.png' for r in res)
-    
-    search.remove_meme_from_index(1234)
+    assert [r['id'] for r in res if r['filename'] == 'x.png'] == [meme.id]
+
+    search.remove_meme_from_index(meme.id)
     res2 = search.search_memes('desc')
-    assert not any(r.get('id') == 1234 for r in res2)
+    assert not any(r.get('id') == meme.id for r in res2)
 
 
 def _fake_fs(called):
@@ -191,7 +192,7 @@ def test_rebuild_index_writer_cancel_on_exception(monkeypatch, caplog, db_sessio
     monkeypatch.setattr(search, 'FileStorage', _fake_fs(called))
 
     with nullcontext(db_session) as sess:
-        sess.add(Meme(filename='a.png', description='x', status='filled'))
+        sess.add(make_meme('a.png', description='x', status='filled'))
         sess.commit()
         with pytest.raises(RuntimeError):
             search.rebuild_index(sess.get_bind())
@@ -204,7 +205,7 @@ def test_rebuild_index_keeps_the_old_index_when_the_database_read_fails(monkeypa
     caplog.set_level('ERROR')
     idx = tmp_path / 'whooshidx'
     monkeypatch.setattr(search, 'INDEX_DIR', str(idx))
-    search.add_meme_to_index(Meme(id=1, filename='old.png', description='precious', status='filled'))
+    search.add_meme_to_index(make_meme('old.png', description='precious', status='filled'))
 
     from contextlib import contextmanager
     @contextmanager
@@ -253,15 +254,15 @@ def test_add_and_remove_meme_uses_open_index(tmp_path):
     s_mod.INDEX_DIR = str(idx)
     s_mod.init_index()
 
-    meme = Meme(id=5555, filename='open.png', description='open-index', status='filled')
+    meme = make_meme('open.png', description='open-index', status='filled')
 
     search.add_meme_to_index(meme)
     res = search.search_memes('open-index')
     assert any(r['filename'] == 'open.png' for r in res)
 
-    search.remove_meme_from_index(5555)
+    search.remove_meme_from_index(meme.id)
     res2 = search.search_memes('open-index')
-    assert not any(r.get('id') == 5555 for r in res2)
+    assert not any(r.get('id') == meme.id for r in res2)
 
 
 def test_add_meme_to_index_handles_storage_exception(monkeypatch, tmp_path, caplog):
@@ -274,7 +275,7 @@ def test_add_meme_to_index_handles_storage_exception(monkeypatch, tmp_path, capl
             raise RuntimeError('create fail')
     monkeypatch.setattr(search, 'FileStorage', BadFS)
 
-    meme = Meme(id=999, filename='bad.png', description='x', status='filled')
+    meme = make_meme('bad.png', description='x', status='filled')
     caplog.set_level('WARNING')
     search.add_meme_to_index(meme)
     assert any('Failed to add meme to index' in r.message for r in caplog.records)
@@ -297,36 +298,6 @@ def test_remove_meme_from_index_handles_writer_exception(monkeypatch, tmp_path, 
     monkeypatch.setattr(search, 'FileStorage', BadFS)
 
     caplog.set_level('WARNING')
-    search.remove_meme_from_index(42)
+    search.remove_meme_from_index(meme_id('anything'))
     # With new try/except implementation, exceptions are caught and logged as warning
     assert any('Failed to remove meme from index' in r.message for r in caplog.records)
-
-
-def test_search_memes_handles_non_int_id(monkeypatch, tmp_path, caplog):
-    class FakeResult(dict):
-        def __init__(self):
-            super().__init__({'id': 'not-an-int'})
-        @property
-        def score(self):
-            return 1.0
-    class FakeSearcher:
-        def search(self, query, limit=None):
-            return [FakeResult()]
-        def close(self):
-            pass
-    class FakeIndex:
-        def searcher(self):
-            return FakeSearcher()
-    class BadFS:
-        def __init__(self, path):
-            pass
-        def has_index(self):
-            return True
-        def open_index(self):
-            return FakeIndex()
-    monkeypatch.setattr(search, 'FileStorage', BadFS)
-
-    caplog.set_level('ERROR')
-    res = search.search_memes('anything')
-    assert res == []
-    assert any('Search failed' in r.message for r in caplog.records)

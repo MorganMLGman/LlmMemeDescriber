@@ -100,7 +100,7 @@ def test_configure_logging_sets_noisy_loggers_to_warning():
         logging.getLogger().handlers[:] = []
         s = Settings(public_mode=True, logging_level="INFO")
         configure_logging(s)
-        for n in ['httpx', 'httpcore', 'webdav4', 'urllib3']:
+        for n in ['httpx', 'httpcore', 'boto3', 'botocore', 's3transfer', 'urllib3']:
             assert logging.getLogger(n).level == logging.WARNING
     finally:
         _restore_logging(snap)

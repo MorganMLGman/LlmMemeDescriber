@@ -1,22 +1,23 @@
 """SYNC_MAX_RECORDS: each sync cycle adds and describes at most N files; later cycles pick up the rest."""
+import random
+from io import BytesIO
 from types import SimpleNamespace
 
+from PIL import Image
 import pytest
 from sqlmodel import Session, select
 
+from llm_memedescriber import search
+from llm_memedescriber.ingest import ingest
+from llm_memedescriber.layout import INBOX_PREFIX
 from llm_memedescriber.main import App
 from llm_memedescriber.models import Meme
+from tests._helpers import make_meme
 
 
-class FakeStorage:
-    def __init__(self, names):
-        self.names = names
-
-    def list_files(self, path, recursive=False):
-        return [{"name": n, "is_dir": False} for n in self.names]
-
-    def download_file(self, name):
-        return b"\x89PNG"
+@pytest.fixture(autouse=True)
+def index_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(search, "INDEX_DIR", str(tmp_path / "index"))
 
 
 class FakeModels:
@@ -24,13 +25,23 @@ class FakeModels:
         return SimpleNamespace(content='{"kategoria": "k", "opis": "o", "keywordy": "a", "tekst": "t"}')
 
 
-def _app(make_engine, names, limit):
+def png(seed):
+    """A small noise image; different seeds give different bytes, so different memes."""
+    rnd = random.Random(seed)
+    image = Image.frombytes("RGB", (24, 24), bytes(rnd.randrange(256) for _ in range(24 * 24 * 3)))
+    out = BytesIO()
+    image.save(out, "PNG")
+    return out.getvalue()
+
+
+def _app(make_engine, store, inbox, limit):
+    """An App on a fresh database; `inbox` file names are dropped into inbox/ with distinct images."""
     engine = make_engine()
-    settings = SimpleNamespace(webdav_url="http://dav.test", webdav_path="/m", google_genai_model="m", sync_max_records=limit,
-                               max_generation_attempts=3)
-    app = App(settings, FakeStorage(names), genai_client=SimpleNamespace(models=FakeModels()), engine=engine)
-    app._compute_phashes = lambda names: None  # not under test; avoids image decoding
-    return app, engine
+    settings = SimpleNamespace(google_genai_model="m", sync_max_records=limit, max_generation_attempts=3,
+                               inbox_settle_seconds=0)
+    for name in inbox:
+        store.put(INBOX_PREFIX + name, png(name))
+    return App(settings, store, genai_client=SimpleNamespace(models=FakeModels()), engine=engine), engine
 
 
 def _status(engine):
@@ -38,9 +49,18 @@ def _status(engine):
         return {m.filename: m.status for m in session.exec(select(Meme)).all()}
 
 
-def test_cycles_add_and_describe_at_most_the_limit(make_engine):
-    names = [f"m{i}.png" for i in range(5)]
-    app, engine = _app(make_engine, names, limit=2)
+def _register(engine, store, names, **fields_by_name):
+    """Meme rows (one transaction each, so their creation order is the order of `names`) with their files in the store."""
+    for name in names:
+        row = make_meme(name, **{"status": "pending", **fields_by_name.get(name, {})})
+        store.put(row.storage_key, png(name))
+        with Session(engine) as session:
+            session.add(row)
+            session.commit()
+
+
+def test_cycles_add_and_describe_at_most_the_limit(make_engine, store):
+    app, engine = _app(make_engine, store, [f"m{i}.png" for i in range(5)], limit=2)
 
     first = app._sync_and_process_impl()
     assert (first["added"], first["saved"]) == (2, 2)
@@ -56,20 +76,17 @@ def test_cycles_add_and_describe_at_most_the_limit(make_engine):
     assert app._sync_and_process_impl()["added"] == 0
 
 
-def test_no_limit_processes_everything_in_one_cycle(make_engine):
-    app, engine = _app(make_engine, [f"m{i}.png" for i in range(5)], limit=None)
+def test_no_limit_processes_everything_in_one_cycle(make_engine, store):
+    app, engine = _app(make_engine, store, [f"m{i}.png" for i in range(5)], limit=None)
 
     result = app._sync_and_process_impl()
 
     assert (result["added"], result["saved"]) == (5, 5)
 
 
-def test_limit_also_caps_descriptions_of_already_known_pending_files(make_engine):
-    app, engine = _app(make_engine, [f"m{i}.png" for i in range(4)], limit=None)
-    with Session(engine) as session:
-        for i in range(4):
-            session.add(Meme(filename=f"m{i}.png", status="pending"))
-        session.commit()
+def test_limit_also_caps_descriptions_of_already_known_pending_files(make_engine, store):
+    app, engine = _app(make_engine, store, [], limit=None)
+    _register(engine, store, [f"m{i}.png" for i in range(4)])
     app.settings.sync_max_records = 3
 
     result = app._sync_and_process_impl()
@@ -78,17 +95,13 @@ def test_limit_also_caps_descriptions_of_already_known_pending_files(make_engine
     assert sorted(_status(engine).values()) == ["filled", "filled", "filled", "pending"]
 
 
-def test_unsupported_and_repeatedly_failing_files_do_not_starve_the_rest(make_engine):
-    names = [f"m{i}.png" for i in range(6)]
-    app, engine = _app(make_engine, names, limit=2)
-    with Session(engine) as session:
-        session.add(Meme(filename="m0.png", status="unsupported"))
-        session.add(Meme(filename="m1.png", status="pending", attempts=2, last_error="boom"))
-        session.add(Meme(filename="m2.png", status="pending", attempts=2, last_error="boom"))
-        session.add(Meme(filename="m3.png", status="pending"))
-        session.add(Meme(filename="m4.png", status="pending"))
-        session.add(Meme(filename="m5.png", status="pending"))
-        session.commit()
+def test_unsupported_and_repeatedly_failing_files_do_not_starve_the_rest(make_engine, store):
+    app, engine = _app(make_engine, store, [], limit=2)
+    _register(engine, store, [f"m{i}.png" for i in range(6)], **{
+        "m0.png": {"status": "unsupported"},
+        "m1.png": {"attempts": 2, "last_error": "boom"},
+        "m2.png": {"attempts": 2, "last_error": "boom"},
+    })
 
     result = app._sync_and_process_impl()
 
@@ -98,33 +111,23 @@ def test_unsupported_and_repeatedly_failing_files_do_not_starve_the_rest(make_en
     assert status["m0.png"] == "unsupported" and status["m1.png"] == "pending"
 
 
-def test_re_uploaded_removed_file_comes_back_as_pending_immediately(make_engine):
-    app, engine = _app(make_engine, ["back.png"], limit=1)
-    app.genai_client = None  # description generation cannot rescue it
+def test_an_inbox_file_that_is_already_in_the_library_does_not_use_up_the_limit_or_reset_the_meme(make_engine, store):
+    app, engine = _app(make_engine, store, [], limit=1)
+    known = ingest(engine, store, png("a_known.png"), "a_known.png").meme_id
     with Session(engine) as session:
-        session.add(Meme(filename="back.png", status="removed", attempts=5, last_error="old"))
+        row = session.get(Meme, known)
+        row.status, row.description, row.attempts = "filled", "keep me", 2
+        session.add(row)
         session.commit()
+    store.put(INBOX_PREFIX + "a_again.png", png("a_known.png"))   # same bytes: the same meme
+    store.put(INBOX_PREFIX + "b_new.png", png("b_new.png"))
 
-    result = app._sync_and_process_impl()
+    first = app._sync_and_process_impl()
 
-    assert result["added"] == 1
+    assert first["added"] == 1   # the repeat sorts first but is no new meme, so the new file still fits
+    assert list(store.list(INBOX_PREFIX)) == []
     with Session(engine) as session:
-        meme = session.exec(select(Meme)).one()
-    assert (meme.status, meme.attempts, meme.last_error) == ("pending", 0, None)
-    assert app._sync_and_process_impl()["added"] == 0   # no longer occupies a slot next cycle
-
-
-def test_transient_read_error_does_not_reset_existing_rows(make_engine):
-    app, engine = _app(make_engine, ["done.png", "weird.png"], limit=None)
-    with Session(engine) as session:
-        session.add(Meme(filename="done.png", status="filled", description="keep me", attempts=2))
-        session.add(Meme(filename="weird.png", status="unsupported", attempts=1))
-        session.commit()
-    app._load_known_filenames = lambda: []  # as if the DB read failed once
-
-    app._sync_and_process_impl()
-
-    with Session(engine) as session:
-        rows = {m.filename: m for m in session.exec(select(Meme)).all()}
-    assert (rows["done.png"].status, rows["done.png"].description, rows["done.png"].attempts) == ("filled", "keep me", 2)
-    assert (rows["weird.png"].status, rows["weird.png"].attempts) == ("unsupported", 1)
+        old = session.get(Meme, known)
+        assert (old.status, old.description, old.attempts) == ("filled", "keep me", 2)
+        assert len(session.exec(select(Meme)).all()) == 2
+    assert app._sync_and_process_impl()["added"] == 0

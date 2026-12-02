@@ -15,7 +15,7 @@ ENV UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never UV_NO_CACHE=1
 COPY pyproject.toml uv.lock /app/
 RUN uv sync --locked --no-dev --no-install-project
 
-RUN mkdir -p /data && chmod 755 /data
+RUN mkdir -p /data /media && chmod 755 /data /media
 
 FROM python:3.14-slim AS production
 ARG TARGETARCH
@@ -34,7 +34,8 @@ RUN apt-get update \
 
 COPY --from=builder /app/.venv /app/.venv
 COPY --from=builder /data /data
-VOLUME ["/data"]
+COPY --from=builder /media /media
+VOLUME ["/data", "/media"]
 
 ENV PYTHONUNBUFFERED=1
 ENV LOGGING_LEVEL=INFO
@@ -55,4 +56,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD ["/app/.venv/bin/python", "/app/healthcheck.py"]
 
 ENTRYPOINT ["/app/.venv/bin/python", "/app/entrypoint.py"]
-CMD ["python", "-m", "uvicorn", "llm_memedescriber.app:app", "--host", "0.0.0.0", "--port", "8443", "--ssl-certfile=/data/certs/server.crt", "--ssl-keyfile=/data/certs/server.key", "--log-level", "info", "--no-access-log"]
+CMD ["python", "-m", "uvicorn", "llm_memedescriber.app:app", "--host", "0.0.0.0", "--port", "8443", "--log-level", "info", "--no-access-log"]

@@ -14,7 +14,7 @@ from sqlalchemy.engine import Engine
 
 from ..auth import OIDCAuthContext, verify_api_token_not_revoked, verify_basic_auth_user
 from ..config import Settings, load_settings
-from ..constants import sanitize_filename
+from ..constants import is_meme_id
 from ..db_helpers import log_audit_action
 
 logger = logging.getLogger(__name__)
@@ -71,17 +71,16 @@ def get_app_instance(request: Request) -> Optional[Any]:
     return getattr(request.app.state, 'app_instance', None)
 
 
-def get_storage(request: Request) -> Optional[Any]:
-    """The storage adapter of the running app, or None when WebDAV is not configured."""
-    return getattr(get_app_instance(request), 'storage', None)
+def get_store(request: Request) -> Optional[Any]:
+    """The object store of the running app, or None before startup finished."""
+    return getattr(get_app_instance(request), 'store', None)
 
 
-def clean_filename(filename: str) -> str:
-    """sanitize_filename() that reports bad input as HTTP 400."""
-    try:
-        return sanitize_filename(filename)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+def clean_meme_id(meme_id: str) -> str:
+    """The id itself; anything that cannot be a meme id (64 lowercase hex characters) is a meme that does not exist."""
+    if not is_meme_id(meme_id):
+        raise HTTPException(status_code=404, detail="Meme not found")
+    return meme_id
 
 
 def audit(engine, user_info: Optional[Dict], action: str, *, request: Optional[Request] = None,

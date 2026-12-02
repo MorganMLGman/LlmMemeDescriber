@@ -2,6 +2,7 @@
 import asyncio
 import datetime
 import logging
+import secrets
 from typing import Any, Dict, List
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -11,162 +12,115 @@ from sqlmodel import select
 
 from ..auth import hash_token, share_token_digest, verify_share_token_db
 from ..db_helpers import session_scope
-from ..media import stream_from_storage
-from ..models import (FileShareToken, ShareTokenInfo)
-from .deps import (audit, clean_filename, get_engine, get_storage, limiter, require_auth)
+from ..media import stream_meme
+from ..models import FileShareToken, Meme, ShareTokenInfo
+from .deps import audit, clean_meme_id, get_engine, get_store, limiter, require_auth
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-@router.get("/memes/{filename}/download", tags=["memes"])
-async def download_meme(filename: str, user_info: Dict = Depends(require_auth), storage: Any = Depends(get_storage)):
-    """Download raw meme bytes from WebDAV proxy. REQUIRES AUTHENTICATION."""
-    filename = clean_filename(filename)
-    
-    if not storage:
-        raise HTTPException(status_code=503, detail='Storage is not configured')
-    try:
-        return await stream_from_storage(storage, filename)
-    except HTTPException:
-        raise
-    except FileNotFoundError:
-        logger.info('File not found: %s', filename)
-        raise HTTPException(status_code=404, detail='File not found in storage')
-    except IOError as exc:
-        logger.exception('Storage error for %s: %s', filename, exc)
-        raise HTTPException(status_code=503, detail='Storage error')
-    except Exception as exc:
-        logger.exception('Failed to download %s: %s', filename, exc)
-        raise HTTPException(status_code=500, detail='Download failed')
+def _meme_for_download(engine: Engine, meme_id: str) -> Meme:
+    with session_scope(engine) as session:
+        meme = session.get(Meme, meme_id)
+        if meme is None:
+            raise HTTPException(status_code=404, detail="Meme not found")
+        session.expunge(meme)
+        return meme
 
 
-@router.get("/memes/{filename}/share-link", tags=["memes"])
+@router.get("/memes/{meme_id}/download", tags=["memes"])
+def download_meme(meme_id: str, user_info: Dict = Depends(require_auth), engine: Engine = Depends(get_engine), store: Any = Depends(get_store)):
+    """Download the raw file of a meme. REQUIRES AUTHENTICATION."""
+    meme = _meme_for_download(engine, clean_meme_id(meme_id))
+    if store is None:
+        raise HTTPException(status_code=503, detail='Storage is not available')
+    return stream_meme(store, meme)
+
+
+@router.get("/memes/{meme_id}/share-link", tags=["memes"])
 @limiter.limit("10/minute")
-def generate_share_link(request: Request, filename: str, user_info: Dict = Depends(require_auth), engine: Engine = Depends(get_engine)):
+def generate_share_link(request: Request, meme_id: str, user_info: Dict = Depends(require_auth), engine: Engine = Depends(get_engine)):
     """Generate a temporary, signed share link for a meme (valid for 24h). REQUIRES AUTHENTICATION.
-    
+
     Generates a new random token each time (allowing multiple valid links).
     Token is hashed with Argon2id and stored in DB.
     """
-    filename = clean_filename(filename)
-    
-    # Generate random token (not stored in DB)
-    import secrets
-    raw_token = secrets.token_urlsafe(32)
+    meme_id = clean_meme_id(meme_id)
+
+    raw_token = secrets.token_urlsafe(32)  # not stored in the DB
     token_hash = hash_token(raw_token)
-    
-    expires_at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=24)
-    
-    try:
-        with session_scope(engine) as session:
-            # Create new token (allow multiple tokens for same file)
-            share_token = FileShareToken(
-                filename=filename,
-                token_hash=token_hash,
-                token_digest=share_token_digest(raw_token),
-                created_by=user_info.get('sub', 'unknown'),
-                created_at=datetime.datetime.now(datetime.timezone.utc),
-                expires_at=expires_at
-            )
-            session.add(share_token)
-            session.commit()
-            
-            # Audit log
-            audit(engine, user_info, "CREATE_SHARE_LINK", request=request, resource=filename, resource_type="file")
-    except Exception:
-        logger.exception("Failed to create share token")
-        raise HTTPException(status_code=500, detail="Failed to create share link")
-    
-    # Construct full URL
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    with session_scope(engine) as session:
+        if session.get(Meme, meme_id) is None:
+            raise HTTPException(status_code=404, detail="Meme not found")
+        session.add(FileShareToken(
+            meme_id=meme_id,
+            token_hash=token_hash,
+            token_digest=share_token_digest(raw_token),
+            created_by=user_info.get('sub', 'unknown'),
+            created_at=now,
+            expires_at=now + datetime.timedelta(hours=24),
+        ))
+        session.commit()
+    audit(engine, user_info, "CREATE_SHARE_LINK", request=request, resource=meme_id, resource_type="file")
+
     base_url = str(request.base_url).rstrip('/')
-    share_url = f"{base_url}/memes/{filename}/shared?token={raw_token}"
-    
-    return {"url": share_url, "expires_in": "24h"}
+    return {"url": f"{base_url}/memes/{meme_id}/shared?token={raw_token}", "expires_in": "24h"}
 
 
-@router.get("/memes/{filename}/shared", tags=["memes"])
-async def access_shared_meme(filename: str, token: str, engine: Engine = Depends(get_engine), storage: Any = Depends(get_storage)):
+@router.get("/memes/{meme_id}/shared", tags=["memes"])
+async def access_shared_meme(meme_id: str, token: str, engine: Engine = Depends(get_engine), store: Any = Depends(get_store)):
     """Access a shared meme via signed token. PUBLIC (validated by token)."""
-    filename = clean_filename(filename)
-    
+    meme_id = clean_meme_id(meme_id)
+
     # Off the event loop: DB access, plus Argon2 for links issued before digests existed.
-    if not await asyncio.to_thread(verify_share_token_db, token, filename, engine):
+    if not await asyncio.to_thread(verify_share_token_db, token, meme_id, engine):
         # Add a small delay to prevent timing attacks/brute force
         await asyncio.sleep(2.0)
         raise HTTPException(status_code=403, detail="Invalid or expired share token")
-    
-    if not storage:
-        raise HTTPException(status_code=503, detail='Storage is not configured')
 
-    try:
-        return await stream_from_storage(storage, filename)
-    except HTTPException:
-        raise
-    except FileNotFoundError:
-        logger.info('Shared file not found: %s', filename)
-        raise HTTPException(status_code=404, detail='File not found in storage')
-    except Exception as exc:
-        logger.exception('Failed to download shared file %s: %s', filename, exc)
-        raise HTTPException(status_code=500, detail='Download failed')
+    meme = await asyncio.to_thread(_meme_for_download, engine, meme_id)
+    if store is None:
+        raise HTTPException(status_code=503, detail='Storage is not available')
+    return await asyncio.to_thread(stream_meme, store, meme)  # opening the object can be a network round trip
 
 
 @router.get("/api/share-tokens", tags=["memes"], response_model=List[ShareTokenInfo])
 def list_share_tokens(request: Request, user_info: Dict = Depends(require_auth), engine: Engine = Depends(get_engine)):
     """List all active share tokens generated by the current user."""
-    user_id = user_info.get('sub')
-    
-    try:
-        with session_scope(engine) as session:
-            tokens = session.exec(
-                select(FileShareToken)
-                .where(FileShareToken.created_by == user_id)
-                .order_by(desc(FileShareToken.created_at))
-            ).all()
-            
-            return [
-                ShareTokenInfo(
-                    id=t.id,
-                    filename=t.filename,
-                    created_at=t.created_at,
-                    expires_at=t.expires_at,
-                    used_count=t.used_count
-                )
-                for t in tokens
-            ]
-    except Exception as e:
-        logger.error(f"Failed to list share tokens: {e}")
-        raise HTTPException(status_code=500, detail="Failed to list share tokens")
+    with session_scope(engine) as session:
+        rows = session.exec(
+            select(FileShareToken, Meme.filename)
+            .join(Meme, Meme.id == FileShareToken.meme_id)
+            .where(FileShareToken.created_by == user_info.get('sub'))
+            .order_by(desc(FileShareToken.created_at))
+        ).all()
+        return [
+            ShareTokenInfo(id=t.id, meme_id=t.meme_id, filename=filename, created_at=t.created_at,
+                           expires_at=t.expires_at, used_count=t.used_count)
+            for t, filename in rows
+        ]
 
 
 @router.delete("/api/share-tokens/{token_id}", tags=["memes"])
 def revoke_share_token(token_id: int, request: Request, user_info: Dict = Depends(require_auth), engine: Engine = Depends(get_engine)):
     """Revoke (delete) a share token."""
     user_id = user_info.get('sub')
-    
-    try:
-        with session_scope(engine) as session:
-            token = session.exec(
-                select(FileShareToken)
-                .where(FileShareToken.id == token_id)
-                .where(FileShareToken.created_by == user_id)
-            ).first()
-            
-            if not token:
-                raise HTTPException(status_code=404, detail="Token not found")
-            
-            filename = token.filename
-            session.delete(token)
-            session.commit()
-            
-            logger.info(f"Share token for {filename} revoked by user {user_id}")
-            
-            # Audit log
-            audit(engine, user_info, "REVOKE_SHARE_TOKEN", request=request, resource=filename, details={"token_id": token_id})
-            
-            return {"status": "deleted", "token_id": token_id}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Failed to delete share token: {e}")
-        raise HTTPException(status_code=500, detail="Failed to delete share token")
+
+    with session_scope(engine) as session:
+        token = session.exec(
+            select(FileShareToken)
+            .where(FileShareToken.id == token_id)
+            .where(FileShareToken.created_by == user_id)
+        ).first()
+        if not token:
+            raise HTTPException(status_code=404, detail="Token not found")
+        meme_id = token.meme_id
+        session.delete(token)
+        session.commit()
+
+    logger.info("Share token for %s revoked by user %s", meme_id, user_id)
+    audit(engine, user_info, "REVOKE_SHARE_TOKEN", request=request, resource=meme_id, details={"token_id": token_id})
+    return {"status": "deleted", "token_id": token_id}

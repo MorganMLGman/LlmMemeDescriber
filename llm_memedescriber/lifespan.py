@@ -2,7 +2,6 @@
 import asyncio
 import datetime
 import logging
-import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -10,20 +9,18 @@ from sqlmodel import select
 
 from .auth import OIDCAuthContext
 from .config import Settings, configure_logging, parse_interval
-from .constants import PREVIEW_SIZE, VIDEO_EXTENSIONS, is_supported
 from .db import init_db
 from .db_helpers import session_scope
 from .genai_client import get_client
 from .main import App
-from .media import aget_or_generate_preview
+from .deduplication import compute_and_persist_phash
 from .models import FileShareToken, Meme, UserToken
-from .preview_helpers import cleanup_orphaned_cache, get_cache_path, restore_preview_cache, save_preview_cache
+from .object_store import build_object_store
+from .previews import pregenerate_previews
 from .routes.deps import get_settings
 from .search import rebuild_index
 from .ssl_helpers import validate_certificate_files
 from .media_tools import initialize_gpu_detection
-from .storage_helpers import compute_and_persist_phash
-from .storage_workers import build_storage
 
 logger = logging.getLogger(__name__)
 
@@ -43,76 +40,19 @@ def _log_auth_mode(settings: Settings) -> None:
         logger.info("OIDC authentication enabled")
 
 
-def _purge_stale_memes(engine) -> None:
-    """Drop memes marked 'removed' and rows whose file type is no longer supported."""
-    try:
-        with session_scope(engine) as session:
-            removed = session.exec(select(Meme).where(Meme.status == 'removed')).all()
-            for meme in removed:
-                session.delete(meme)
-            if removed:
-                session.commit()
-                logger.info("Cleaned up %d removed memes from database", len(removed))
-                cleanup_orphaned_cache(set(session.exec(select(Meme.filename)).all()))
-
-            unsupported = [m for m in session.exec(select(Meme)).all() if not is_supported(m.filename)]
-            for meme in unsupported:
-                session.delete(meme)
-            if unsupported:
-                session.commit()
-                logger.info("Cleaned up %d unsupported files from database: %s", len(unsupported), [m.filename for m in unsupported])
-    except Exception:
-        logger.exception("Failed to clean up removed/unsupported memes from database")
-
-
-async def _initialize_phashes(engine, storage) -> None:
-    """Backfill perceptual hashes for memes that have none."""
+def _backfill_phashes(engine, store) -> None:
+    """Compute perceptual hashes for memes that have none (ingest normally sets one, so these are rare)."""
     with session_scope(engine) as session:
-        filenames = [m.filename for m in session.exec(select(Meme).where(Meme.phash.is_(None))).all() if is_supported(m.filename)]
-    if not filenames:
+        ids = list(session.exec(select(Meme.id).where(Meme.phash.is_(None))).all())
+    if not ids:
         logger.info("All memes already have perceptual hashes")
         return
 
-    async def one(filename: str) -> bool:
-        try:
-            return await compute_and_persist_phash(filename, storage, engine, timestamp=1.0) is not None
-        except Exception:
-            logger.exception("Exception while processing phash for %s", filename)
-            return False
-
-    results = await asyncio.gather(*(one(fn) for fn in filenames))
-    successful = sum(results)
-    failed = len(results) - successful
-    logger.info("Perceptual hashes initialized: %d/%d successful, %d failed", successful, len(filenames), failed)
-    if failed > len(filenames) * 0.5:
+    successful = sum(1 for meme_id in ids if compute_and_persist_phash(engine, store, meme_id) is not None)
+    failed = len(ids) - successful
+    logger.info("Perceptual hashes initialized: %d/%d successful, %d failed", successful, len(ids), failed)
+    if failed > len(ids) * 0.5:
         logger.warning("More than 50% memes failed phash calculation. Check storage and image formats.")
-
-
-async def _pregenerate_previews(engine, storage, workers: int) -> None:
-    """Generate thumbnails that are not cached yet, at most `workers` at a time."""
-    with session_scope(engine) as session:
-        missing = [m.filename for m in session.exec(select(Meme)).all()
-                   if is_supported(m.filename) and not _is_cached(m.filename)]
-    if not missing:
-        logger.info("No previews needed pre-generation; cache already populated")
-        return
-
-    semaphore = asyncio.Semaphore(workers)
-
-    async def one(filename: str) -> bool:
-        async with semaphore:
-            try:
-                await aget_or_generate_preview(filename, filename.lower().rsplit('.', 1)[-1] in VIDEO_EXTENSIONS, storage, PREVIEW_SIZE)
-                return True
-            except Exception:
-                return False
-
-    results = await asyncio.gather(*(one(fn) for fn in missing))
-    logger.info("Preview generation complete: %d succeeded, %d failed", sum(results), len(results) - sum(results))
-
-
-def _is_cached(filename: str) -> bool:
-    return os.path.isfile(get_cache_path(filename))
 
 
 async def _step(description: str, coro_or_fn, *args) -> None:
@@ -126,18 +66,15 @@ async def _step(description: str, coro_or_fn, *args) -> None:
         logger.exception("Failed: %s", description)
 
 
-async def _bootstrap(app: FastAPI, settings: Settings, storage) -> None:
+async def _bootstrap(app: FastAPI, settings: Settings, store) -> None:
     """Initial sync, search index, phash backfill, thumbnails, then the worker thread and housekeeping task."""
     worker: App = app.state.app_instance
     engine = app.state.engine
 
     await _step("Running initial sync to populate database", worker.sync_and_process)
     await _step("Building Whoosh search index", rebuild_index, engine)
-    if storage:
-        await _step("Initializing perceptual hashes for deduplication", _initialize_phashes, engine, storage)
-        await _step("Pre-generating preview thumbnails", _pregenerate_previews, engine, storage, settings.preview_workers)
-    else:
-        logger.warning("Storage not configured, skipping phash initialization and preview pre-generation")
+    await _step("Initializing perceptual hashes for deduplication", asyncio.to_thread, _backfill_phashes, engine, store)
+    await _step("Pre-generating preview thumbnails", asyncio.to_thread, pregenerate_previews, engine, store, settings.preview_workers)
     await _step("Starting background worker thread", worker.start)
     await _step("Starting session cleanup task", _start_cleanup_task, app)
 
@@ -198,15 +135,11 @@ async def lifespan(app: FastAPI):
         logger.error("Failed to initialize SSL certificates: %s", exc)
         raise
 
-    try:
-        logger.info("Preview cache restored: %d entries", restore_preview_cache())
-    except Exception:
-        logger.exception("Failed to restore preview cache, continuing with empty cache")
-
     app.state.engine = init_db()
-    _purge_stale_memes(app.state.engine)
 
-    storage = build_storage(settings)
+    store = build_object_store(settings)
+    store.check()  # a mistyped bucket or an unwritable media directory should stop the start, not fail later
+    logger.info("Storage backend: %s", settings.storage_backend)
     genai_client = get_client(settings.google_genai_api_key.get_secret_value()) if settings.google_genai_api_key else None
 
     interval = 60
@@ -215,12 +148,12 @@ async def lifespan(app: FastAPI):
     except Exception:
         logger.exception("Invalid run_interval; defaulting to 60s")
 
-    app.state.app_instance = App(settings=settings, storage=storage, genai_client=genai_client,
+    app.state.app_instance = App(settings=settings, store=store, genai_client=genai_client,
                                  engine=app.state.engine, interval_seconds=interval)
 
     if settings.auto_start_worker:
         logger.info("auto_start_worker enabled")
-        await _bootstrap(app, settings, storage)
+        await _bootstrap(app, settings, store)
 
     yield
 
@@ -228,10 +161,6 @@ async def lifespan(app: FastAPI):
     cleanup_task = getattr(app.state, 'cleanup_task', None)
     if cleanup_task:
         cleanup_task.cancel()
-    try:
-        logger.info("Preview cache saved: %d entries", save_preview_cache())
-    except Exception:
-        logger.exception("Failed to save preview cache on shutdown")
     try:
         app.state.app_instance.stop()
     except Exception:

@@ -1,19 +1,39 @@
-"""POST /memes/{filename}/force-description."""
+"""POST /memes/{meme_id}/force-description."""
 from types import SimpleNamespace
 
 from sqlmodel import Session, select
 
 from llm_memedescriber.models import AuditLog, Meme
+from tests._helpers import make_meme, meme_id
+
+DESCRIPTION = {"kategoria": "k", "opis": "o", "keywordy": "a", "tekst": "t"}
+
+
+def _client_with_meme(app_client, generate, **fields):
+    client = app_client()
+    with Session(client.app.state.engine) as session:
+        session.add(make_meme("a.png", **fields))
+        session.commit()
+    client.app.state.app_instance = SimpleNamespace(generate_description=generate)
+    return client
 
 
 def test_rate_limited_force_does_not_use_up_an_attempt(app_client):
-    client = app_client()
-    with Session(client.app.state.engine) as session:
-        session.add(Meme(filename="a.png", status="pending", attempts=2))
-        session.commit()
-    client.app.state.app_instance = SimpleNamespace(generate_description=lambda name: {"rate_limited": True})
+    engine_holder = {}
 
-    response = client.post("/memes/a.png/force-description")
+    def rate_limited(mid):
+        # What App.generate_description does on a 429: record it without counting an attempt.
+        with Session(engine_holder["engine"]) as session:
+            meme = session.get(Meme, mid)
+            meme.last_error = "rate_limited"
+            session.add(meme)
+            session.commit()
+        return {"rate_limited": True}
+
+    client = _client_with_meme(app_client, rate_limited, status="pending", attempts=2)
+    engine_holder["engine"] = client.app.state.engine
+
+    response = client.post(f"/memes/{meme_id('a.png')}/force-description")
 
     assert response.status_code == 429
     with Session(client.app.state.engine) as session:
@@ -21,121 +41,69 @@ def test_rate_limited_force_does_not_use_up_an_attempt(app_client):
     assert (meme.attempts, meme.last_error) == (0, "rate_limited")   # reset by the force, not re-incremented
 
 
-def _mkv_client(app_client, converted):
-    client = app_client()
-    with Session(client.app.state.engine) as session:
-        session.add(Meme(filename="clip.mkv", status="unsupported", attempts=7, last_error="Unsupported MIME type"))
-        session.commit()
+def test_force_resets_the_row_and_describes_it_by_id(app_client):
     calls = []
 
-    def transcode(name):
-        calls.append(("transcode", name))
-        if not converted["success"]:
-            return converted
-        with Session(client.app.state.engine) as session:   # what the worker does: the row becomes the .mp4
-            meme = session.exec(select(Meme).where(Meme.filename == name)).one()
-            meme.filename, meme.status, meme.attempts = converted["new_filename"], "pending", 0
-            session.add(meme)
-            session.commit()
-        return converted
+    def describe(mid):
+        calls.append(mid)
+        return DESCRIPTION
 
-    def describe(name):
-        calls.append(("describe", name))
-        return {"kategoria": "k", "opis": "o", "keywordy": "a", "tekst": "t"}
+    client = _client_with_meme(app_client, describe, status="unsupported", attempts=7, last_error="boom")
 
-    client.app.state.app_instance = SimpleNamespace(transcode_mkv_exclusively=transcode, generate_description=describe)
-    return client, calls
-
-
-def test_force_on_an_mkv_converts_it_first_and_describes_the_mp4(app_client):
-    client, calls = _mkv_client(app_client, {"success": True, "new_filename": "clip.mp4"})
-
-    response = client.post("/memes/clip.mkv/force-description")
+    response = client.post(f"/memes/{meme_id('a.png')}/force-description")
 
     assert response.status_code == 200
-    assert calls == [("transcode", "clip.mkv"), ("describe", "clip.mp4")]
-    assert response.json()["filename"] == "clip.mp4" and response.json()["status"] == "filled"
-
-
-def test_force_on_an_mkv_reports_a_failed_conversion_and_does_not_describe(app_client):
-    client, calls = _mkv_client(app_client, {"success": False, "error": "ffmpeg failed"})
-
-    response = client.post("/memes/clip.mkv/force-description")
-
-    assert response.status_code == 500 and "ffmpeg failed" in response.json()["detail"]
-    assert calls == [("transcode", "clip.mkv")]
-
-
-def test_force_on_an_mkv_is_refused_while_a_sync_is_running(app_client):
-    client, calls = _mkv_client(app_client, {"success": False, "busy": True, "error": "A sync is in progress"})
-
-    response = client.post("/memes/clip.mkv/force-description")
-
-    assert response.status_code == 409
-    assert calls == [("transcode", "clip.mkv")]
-    with Session(client.app.state.engine) as session:   # a refused request must not touch the row or the audit log
-        meme = session.exec(select(Meme)).one()
-        assert (meme.filename, meme.status, meme.attempts, meme.last_error) == ("clip.mkv", "unsupported", 7, "Unsupported MIME type")
-        assert session.exec(select(AuditLog)).all() == []
-
-
-def test_rate_limited_after_conversion_is_recorded_on_the_mp4_row(app_client):
-    client, calls = _mkv_client(app_client, {"success": True, "new_filename": "clip.mp4"})
-    client.app.state.app_instance.generate_description = lambda name: calls.append(("describe", name)) or {"rate_limited": True}
-
-    response = client.post("/memes/clip.mkv/force-description")
-
-    assert response.status_code == 429
-    with Session(client.app.state.engine) as session:
-        meme = session.exec(select(Meme)).one()
-    assert (meme.filename, meme.last_error, meme.attempts) == ("clip.mp4", "rate_limited", 0)
-
-
-def test_failed_description_after_conversion_leaves_the_mp4_pending(app_client):
-    client, calls = _mkv_client(app_client, {"success": True, "new_filename": "clip.mp4"})
-    client.app.state.app_instance.generate_description = lambda name: calls.append(("describe", name)) or {}
-
-    response = client.post("/memes/clip.mkv/force-description")
-
-    assert response.status_code == 200 and response.json()["force_generation_attempted"] is True
-    assert response.json()["filename"] == "clip.mp4" and response.json()["status"] == "pending"
-
-
-def test_force_on_an_mkv_whose_mp4_already_exists_resets_the_surviving_row(app_client):
-    client, calls = _mkv_client(app_client, {"success": True, "new_filename": "clip.mp4"})
-    with Session(client.app.state.engine) as session:   # the worker's existing_mp4 branch: the mkv row is dropped, the mp4 row stays
-        session.add(Meme(filename="clip.mp4", status="unsupported", attempts=9, last_error="old"))
-        session.commit()
-
-    def transcode(name):
-        calls.append(("transcode", name))
-        with Session(client.app.state.engine) as session:
-            session.delete(session.exec(select(Meme).where(Meme.filename == name)).one())
-            session.commit()
-        return {"success": True, "new_filename": "clip.mp4"}
-
-    client.app.state.app_instance.transcode_mkv_exclusively = transcode
-    client.app.state.app_instance.generate_description = lambda name: calls.append(("describe", name)) or {"rate_limited": True}
-
-    assert client.post("/memes/clip.mkv/force-description").status_code == 429
-
-    with Session(client.app.state.engine) as session:
-        meme = session.exec(select(Meme)).one()
-    assert (meme.filename, meme.status, meme.attempts) == ("clip.mp4", "pending", 0)   # was unsupported / 9
-
-
-def test_force_audit_records_the_conversion(app_client):
-    client, _ = _mkv_client(app_client, {"success": True, "new_filename": "clip.mp4"})
-
-    client.post("/memes/clip.mkv/force-description")
-
+    assert calls == [meme_id("a.png")]
+    body = response.json()
+    assert (body["id"], body["status"], body["attempts"], body["description"]) == (meme_id("a.png"), "filled", 0, "o")
     with Session(client.app.state.engine) as session:
         entry = session.exec(select(AuditLog).where(AuditLog.action == "FORCE_DESCRIPTION_GENERATION")).one()
-    assert (entry.resource, entry.details) == ("clip.mp4", '{"converted_from": "clip.mkv"}')
+    assert entry.resource == meme_id("a.png")
 
 
-def test_force_on_a_missing_mkv_is_a_404_without_converting(app_client):
-    client, calls = _mkv_client(app_client, {"success": True, "new_filename": "x.mp4"})
+def test_failed_description_leaves_the_meme_pending(app_client):
+    client = _client_with_meme(app_client, lambda mid: {}, status="failed", attempts=5)
 
-    assert client.post("/memes/nothere.mkv/force-description").status_code == 404
+    response = client.post(f"/memes/{meme_id('a.png')}/force-description")
+
+    assert response.status_code == 200 and response.json()["force_generation_attempted"] is True
+    assert (response.json()["status"], response.json()["attempts"]) == ("pending", 0)
+
+
+def test_a_crashing_generation_is_a_500_with_the_reason(app_client):
+    def explode(mid):
+        raise RuntimeError("model down")
+
+    client = _client_with_meme(app_client, explode)
+
+    response = client.post(f"/memes/{meme_id('a.png')}/force-description")
+
+    assert response.status_code == 500 and "model down" in response.json()["detail"]
+
+
+def test_force_on_a_missing_meme_is_a_404_without_describing(app_client):
+    calls = []
+    client = _client_with_meme(app_client, lambda mid: calls.append(mid) or {})
+
+    assert client.post(f"/memes/{meme_id('nothere.png')}/force-description").status_code == 404
     assert calls == []
+
+
+def test_force_with_an_id_that_is_not_a_hash_is_a_404(app_client):
+    calls = []
+    client = _client_with_meme(app_client, lambda mid: calls.append(mid) or {})
+
+    assert client.post("/memes/a.png/force-description").status_code == 404
+    assert calls == []
+
+
+def test_force_before_the_app_is_ready_is_a_503(app_client):
+    client = app_client()
+    client.app.state.app_instance = None
+    with Session(client.app.state.engine) as session:
+        session.add(make_meme("a.png", status="failed", attempts=3))
+        session.commit()
+
+    assert client.post(f"/memes/{meme_id('a.png')}/force-description").status_code == 503
+    with Session(client.app.state.engine) as session:
+        assert session.exec(select(Meme)).one().attempts == 3   # a refused request leaves the row alone

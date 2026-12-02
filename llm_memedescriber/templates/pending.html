@@ -109,20 +109,20 @@
         `;
 
         for (const meme of memes) {
-            const mimeType = meme.filename.toLowerCase().endsWith('.mp4') ? 'video/mp4' : 'image/jpeg';
-            const isVideo = mimeType.startsWith('video');
+            const mimeType = meme.content_type || '';
+            const isVideo = mimeType.startsWith('video/');
             
             html += `
                 <div class="col-lg-3 col-md-4 col-sm-6">
-                    <div class="meme-card" onclick="previewPendingMeme('${encodeURIComponent(meme.filename)}')">
+                    <div class="meme-card" onclick="previewPendingMeme('${meme.id}')">
                         ${isVideo ? 
                             `<video style="width: 100%; height: 250px; object-fit: cover; background: #f0f0f0;" controls>
-                                <source src="/memes/${encodeURIComponent(meme.filename)}/download" type="${mimeType}">
+                                <source src="/memes/${meme.id}/download" type="${escapeHtml(mimeType)}">
                             </video>` :
-                            `<img src="/memes/${encodeURIComponent(meme.filename)}/preview" style="width: 100%; height: 250px; object-fit: cover;" alt="Meme preview">`
+                            `<img src="/memes/${meme.id}/preview" style="width: 100%; height: 250px; object-fit: cover;" alt="Meme preview">`
                         }
                         <div class="card-body">
-                            <p class="card-text small text-truncate" title="${meme.filename}">${meme.filename}</p>
+                            <p class="card-text small text-truncate" title="${escapeHtml(meme.filename)}">${escapeHtml(meme.filename)}</p>
                             <div style="display: flex; gap: 8px; flex-wrap: wrap;">
                                 <span class="badge bg-warning">Pending</span>
                                 <span class="badge bg-info">${meme.attempts || 0} attempts</span>
@@ -137,25 +137,25 @@
         container.innerHTML = html;
     }
 
-    async function previewPendingMeme(filename) {
-        const meme = allPendingMemes.find(m => m.filename === decodeURIComponent(filename));
+    async function previewPendingMeme(memeId) {
+        const meme = allPendingMemes.find(m => m.id === memeId);
         if (!meme) return;
 
         currentPreviewMeme = meme;
-        const mimeType = meme.filename.toLowerCase().endsWith('.mp4') ? 'video/mp4' : 'image/jpeg';
-        const isVideo = mimeType.startsWith('video');
+        const mimeType = meme.content_type || '';
+        const isVideo = mimeType.startsWith('video/');
 
         document.getElementById('previewTitle').textContent = meme.filename;
         
         if (isVideo) {
             document.getElementById('previewImage').style.display = 'none';
             document.getElementById('previewVideo').style.display = 'block';
-            document.getElementById('previewVideoSource').src = `/memes/${filename}/download`;
+            document.getElementById('previewVideoSource').src = `/memes/${memeId}/download`;
             document.getElementById('previewVideoSource').type = mimeType;
         } else {
             document.getElementById('previewImage').style.display = 'block';
             document.getElementById('previewVideo').style.display = 'none';
-            document.getElementById('previewImage').src = `/memes/${filename}/preview`;
+            document.getElementById('previewImage').src = `/memes/${memeId}/preview`;
         }
 
         document.getElementById('previewDetails').innerHTML = `
@@ -170,13 +170,12 @@
     async function generateSinglePendingDescription() {
         if (!currentPreviewMeme) return;
         
-        const filename = encodeURIComponent(currentPreviewMeme.filename);
         const btn = document.getElementById('generateSingleBtn');
         btn.disabled = true;
         btn.innerHTML = '⏳ Generating...';
 
         try {
-            const response = await fetch(`/memes/${filename}/force-description`, {
+            const response = await fetch(`/memes/${currentPreviewMeme.id}/force-description`, {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'}
             });
@@ -228,8 +227,7 @@
             status.textContent = `${completed}/${allPendingMemes.length} completed...`;
             
             try {
-                const filename = encodeURIComponent(meme.filename);
-                const response = await fetch(`/memes/${filename}/force-description`, {
+                const response = await fetch(`/memes/${meme.id}/force-description`, {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'}
                 });

@@ -201,6 +201,8 @@ let revokeShareConfirmModal = null;
 let revokeTokenId = null;
 let deleteTokenId = null;
 let revokeShareId = null;
+// share token id -> display name of its meme, for the revoke confirmation
+const shareFilenames = {};
 let newTokenContent = null;
 
 document.addEventListener('DOMContentLoaded', function() {
@@ -340,12 +342,13 @@ function displayShareTokens(tokens) {
     }
 
     container.innerHTML = tokens.map(token => {
+        shareFilenames[token.id] = token.filename;
         return `
         <div class="card token-card active mb-3">
             <div class="card-body">
                 <div class="token-card-header">
                     <h6 class="token-name text-truncate" title="${escapeHtml(token.filename)}">
-                        <a href="#" onclick="openMemeSimplePreview('${escapeHtml(token.filename)}'); return false;" class="text-decoration-none text-dark">
+                        <a href="#" onclick="openMemeSimplePreview('${token.meme_id}'); return false;" class="text-decoration-none text-dark">
                             ${escapeHtml(token.filename)} 🔗
                         </a>
                     </h6>
@@ -367,7 +370,7 @@ function displayShareTokens(tokens) {
                 </div>
                 
                 <div class="token-actions">
-                    <button class="btn btn-sm btn-danger" onclick="showRevokeShareConfirm(${token.id}, '${escapeHtml(token.filename)}')">
+                    <button class="btn btn-sm btn-danger" onclick="showRevokeShareConfirm(${token.id})">
                         ⛔ Revoke Link
                     </button>
                 </div>
@@ -530,9 +533,9 @@ async function confirmDelete() {
     }
 }
 
-function showRevokeShareConfirm(shareId, filename) {
+function showRevokeShareConfirm(shareId) {
     revokeShareId = shareId;
-    document.getElementById('revokeShareFilename').textContent = filename;
+    document.getElementById('revokeShareFilename').textContent = shareFilenames[shareId] || '';
     revokeShareConfirmModal.show();
 }
 
@@ -572,7 +575,8 @@ function showSuccessMessage(message) {
 function escapeHtml(text) {
     const div = document.createElement('div');
     div.textContent = text;
-    return div.innerHTML;
+    // Also escape quotes: the result is interpolated into double-quoted HTML attributes (alt, title)
+    return div.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 function formatDate(dateString) {

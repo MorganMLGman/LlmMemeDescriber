@@ -1,20 +1,23 @@
 import datetime
 from typing import Optional
 
-from sqlalchemy import DateTime
+from sqlalchemy import BigInteger, DateTime
 from sqlmodel import Field, SQLModel
 
 # Every timestamp is stored as timestamptz and comes back timezone-aware (UTC); naive datetimes never reach the app.
 UTC_TIMESTAMP = DateTime(timezone=True)
 
 class Meme(SQLModel, table=True):
-    id: Optional[int] = Field(default=None, primary_key=True)
-    filename: str = Field(index=True, unique=True)
+    """One stored media file. `id` is the SHA-256 (hex) of the stored bytes, so identical files are one meme."""
+    id: str = Field(primary_key=True, max_length=64)
+    filename: str = Field(index=True)  # the name it was uploaded under: a label only, not unique, never a key
+    storage_key: str = Field(unique=True)  # where the object lives in the object store
+    content_type: str
+    size: int = Field(sa_type=BigInteger)
     category: Optional[str] = None
     description: Optional[str] = None
     keywords: Optional[str] = None
     text_in_image: Optional[str] = None
-    source_url: Optional[str] = None
     status: str = Field(default="pending", index=True)
     attempts: int = Field(default=0)
     last_error: Optional[str] = None
@@ -27,8 +30,8 @@ class Meme(SQLModel, table=True):
     is_false_positive: bool = Field(default=False)
 
     def to_api(self) -> dict:
-        """JSON-ready dict for API responses (adds the derived `processed` flag)."""
-        return {**self.model_dump(), 'processed': self.status == 'filled'}
+        """JSON-ready dict for API responses: no storage internals, plus the derived `processed` flag."""
+        return {**self.model_dump(exclude={'storage_key'}), 'processed': self.status == 'filled'}
 
     def apply_description(self, desc: dict) -> None:
         """Copy a Gemini result (Polish keys: kategoria/opis/keywordy/tekst) onto this meme and mark it filled."""
@@ -45,14 +48,13 @@ class Meme(SQLModel, table=True):
 
 
 class Duplicate(SQLModel, table=True):
-    """Represents a duplicate link between two files.
+    """A pair of memes, with `is_false_positive` marking that the pair must not be grouped as duplicates.
 
-    `is_false_positive` marks that this specific duplicate link
-    should be ignored when forming duplicate groups.
+    Rows disappear together with either meme.
     """
     id: Optional[int] = Field(default=None, primary_key=True)
-    filename_a: str = Field(index=True)
-    filename_b: str = Field(index=True)
+    meme_a: str = Field(foreign_key="meme.id", ondelete="CASCADE", index=True, max_length=64)
+    meme_b: str = Field(foreign_key="meme.id", ondelete="CASCADE", index=True, max_length=64)
     is_false_positive: bool = Field(default=False, index=True)
     created_at: datetime.datetime = Field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc), sa_type=UTC_TIMESTAMP)
 
@@ -64,15 +66,18 @@ class DuplicateGroup(SQLModel, table=True):
 
 
 class MemeDuplicateGroup(SQLModel, table=True):
-    """Association table linking memes to duplicate groups.
-
-    We store `filename` to avoid strict foreign key dependencies on numeric IDs,
-    and keep it simple to insert/delete rows.
-    """
+    """Association table linking memes to duplicate groups; a link disappears with its meme or its group."""
     id: Optional[int] = Field(default=None, primary_key=True)
-    group_id: int = Field(index=True)
-    filename: str = Field(index=True)
+    group_id: int = Field(foreign_key="duplicategroup.id", ondelete="CASCADE", index=True)
+    meme_id: str = Field(foreign_key="meme.id", ondelete="CASCADE", index=True, max_length=64)
     created_at: datetime.datetime = Field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc), sa_type=UTC_TIMESTAMP)
+
+
+class AppSetting(SQLModel, table=True):
+    """Operator-editable settings kept in the database (so no file has to survive a restart), e.g. the prompt."""
+    key: str = Field(primary_key=True, max_length=100)
+    value: str
+    updated_at: datetime.datetime = Field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc), sa_type=UTC_TIMESTAMP)
 
 
 class UserToken(SQLModel, table=True):
@@ -101,9 +106,9 @@ class BasicAuthUser(SQLModel, table=True):
 
 
 class FileShareToken(SQLModel, table=True):
-    """Temporary share token for accessing a specific file."""
+    """Temporary share token for accessing a specific meme; it disappears with the meme."""
     id: Optional[int] = Field(default=None, primary_key=True)
-    filename: str = Field(index=True)
+    meme_id: str = Field(foreign_key="meme.id", ondelete="CASCADE", index=True, max_length=64)
     token_hash: str
     token_digest: Optional[str] = Field(default=None, index=True)  # SHA-256 of the (256-bit random) token: lookup key; NULL on links issued before it existed
     created_by: str = Field(index=True)
@@ -134,7 +139,8 @@ class TokenInfo(SQLModel):
 class ShareTokenInfo(SQLModel):
     """Info about a shared file token."""
     id: int
-    filename: str
+    meme_id: str
+    filename: str  # display name of the shared meme
     created_at: datetime.datetime
     expires_at: datetime.datetime
     used_count: int

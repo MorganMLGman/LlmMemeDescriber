@@ -9,6 +9,7 @@ from typing import Iterator, Optional, Union
 import datetime
 import json
 
+from sqlalchemy import text
 from sqlmodel import Session
 import logging
 
@@ -34,6 +35,16 @@ def session_scope(engine) -> Iterator[Session]:
             logger.exception("Failed to close DB session: %s", e)
 
 
+def lock_meme(session: Session, meme_id: str) -> None:
+    """Hold an advisory lock on this meme until the session's transaction ends (commit, rollback or close).
+
+    Everything that creates, restores or removes a meme's row and its files takes it first, so those steps never
+    interleave for one meme, in this process or in another one using the same database. Take the locks of several
+    memes in sorted id order.
+    """
+    session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": int(meme_id[:15], 16)})  # 60 bits: fits a bigint
+
+
 def log_audit_action(
     engine,
     user_id: str,
@@ -51,7 +62,7 @@ def log_audit_action(
         engine: SQLModel engine
         user_id: User who performed the action (OIDC sub or user ID)
         action: Action type (e.g., "DELETE_MEME", "MERGE_DUPLICATES")
-        resource: Resource identifier (e.g., filename, group_id). Optional for actions without specific resource.
+        resource: Resource identifier (e.g., a meme id, group_id). Optional for actions without specific resource.
         resource_type: Type of resource (default: "meme")
         details: Additional context (dict, JSON string or plain text). Dicts are auto-converted to JSON.
         ip_address: IP address of the request (optional)

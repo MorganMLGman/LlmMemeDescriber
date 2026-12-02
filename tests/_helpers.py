@@ -1,4 +1,5 @@
 """Shared test helpers for image and DB utilities used across tests."""
+import hashlib
 import os
 import subprocess
 import time
@@ -17,7 +18,11 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.backends import default_backend
 
+from llm_memedescriber.constants import get_mime_type
 from llm_memedescriber.db import create_db_engine, run_migrations
+from llm_memedescriber.layout import original_key
+from llm_memedescriber.models import Meme
+from llm_memedescriber.object_store import LocalObjectStore, StorageError
 
 
 DATA_DIR = Path(__file__).parent / "data"
@@ -159,34 +164,6 @@ def load_test_image():
 
 
 @pytest.fixture
-def fake_storage_factory():
-    def _make(fail_on=None):
-        return FakeDeleteStorage(fail_on=fail_on)
-    return _make
-
-
-@pytest.fixture
-def fake_client_factory():
-    def _make(mapping):
-        return FakeClient(mapping)
-    return _make
-
-
-@pytest.fixture
-def fake_client_open_factory():
-    def _make(content=None, raise_on_open=False):
-        return FakeClientOpen(content=content, raise_on_open=raise_on_open)
-    return _make
-
-
-@pytest.fixture
-def fake_upload_client_factory():
-    def _make(fail_times=0, fail_exc=None):
-        return FakeUploadClient(fail_times=fail_times, fail_exc=fail_exc)
-    return _make
-
-
-@pytest.fixture
 def caplog_set_level(caplog):
     def _set(level, logger=None):
         if logger:
@@ -211,145 +188,53 @@ def hex_ones(k: int, shift: int = 0) -> str:
     return hex_from_val(val)
 
 
-class FakeDeleteStorage:
-    def __init__(self, fail_on=None):
+def make_image(seed: int = 0, size: int = 64, fmt: str = "PNG") -> bytes:
+    """Bytes of a small noise image: different seeds give different bytes and different perceptual hashes."""
+    import io
+    import random
+    from PIL import Image
+    rng = random.Random(seed)
+    img = Image.new("RGB", (size, size))
+    img.putdata([(rng.randrange(256), rng.randrange(256), rng.randrange(256)) for _ in range(size * size)])
+    out = io.BytesIO()
+    img.save(out, format=fmt)
+    return out.getvalue()
+
+
+def meme_id(name: str) -> str:
+    """A stable fake meme id for `name` (the real ones are file hashes; tests only need valid, distinct ids)."""
+    return hashlib.sha256(name.encode()).hexdigest()
+
+
+def make_meme(filename: str = "a.png", **fields) -> Meme:
+    """A Meme row for tests: id derived from the file name, a plausible storage key, type and size."""
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "png"
+    mid = fields.pop("id", None) or meme_id(filename)
+    fields.setdefault("storage_key", original_key(mid, ext))
+    fields.setdefault("content_type", get_mime_type(ext))
+    fields.setdefault("size", 100)
+    return Meme(id=mid, filename=filename, **fields)
+
+
+class RecordingStore(LocalObjectStore):
+    """A real local store that remembers what was deleted and can be told to fail on chosen keys."""
+
+    def __init__(self, root, fail_delete_on=()):
+        super().__init__(root)
         self.deleted = []
-        self.fail_on = set(fail_on or [])
+        self.fail_delete_on = set(fail_delete_on)
 
-    def delete_file(self, name):
-        if name in self.fail_on:
-            raise IOError("storage failure")  # what WebDavStorage raises for every failure
-        self.deleted.append(name)
-
-class FakeStorage:
-    def __init__(self, content: bytes = None):
-        self.content = content
-        self.download_calls = 0
-        self.extract_calls = 0
-
-    def download_file(self, filename):
-        self.download_calls += 1
-        return self.content
-
-    def extract_video_frame(self, filename, timestamp=1.0):
-        self.extract_calls += 1
-        return self.content
-
-
-class AsyncFakeStorage(FakeStorage):
-    async def async_download_file(self, filename):
-        self.download_calls += 1
-        return self.content
-
-    async def async_extract_video_frame(self, filename, timestamp=1.0):
-        self.extract_calls += 1
-        return self.content
+    def delete(self, key):
+        if key in self.fail_delete_on:
+            raise StorageError("storage failure")
+        self.deleted.append(key)
+        super().delete(key)
 
 
 @pytest.fixture
-def fake_storage_content_factory():
-    def _make(content=None):
-        return FakeStorage(content=content)
-    return _make
-
-
-@pytest.fixture
-def fake_async_storage_factory():
-    def _make(content=None):
-        return AsyncFakeStorage(content=content)
-    return _make
-
-
-class FakeClient:
-    def __init__(self, mapping, file_contents=None, raise_on_open=False, upload_fail_exc=None, remove_fail_exc=None):
-        """Simple fake client for directory listings and basic file ops.
-
-        mapping: dict used for ls(path) -> list
-        file_contents: dict mapping path -> content (bytes or str) for open()
-        raise_on_open: if True, open() raises RuntimeError
-        upload_fail_exc: exception instance to raise from upload_fileobj
-        remove_fail_exc: exception instance to raise from remove
-        """
-        self.mapping = mapping
-        self.file_contents = file_contents or {}
-        self.raise_on_open = raise_on_open
-        self.upload_fail_exc = upload_fail_exc
-        self.remove_fail_exc = remove_fail_exc
-        self.open_calls = []
-        self.last_uploaded = None
-
-    def ls(self, path):
-        if path == "RAISE":
-            raise RuntimeError("boom")
-        return self.mapping.get(path, [])
-
-    def open(self, path, mode='r'):
-        self.open_calls.append((path, mode))
-        if self.raise_on_open:
-            raise RuntimeError("open fail")
-        if path not in self.file_contents:
-            raise FileNotFoundError('not found')
-        content = self.file_contents[path]
-        if isinstance(content, (bytes, bytearray)):
-            from io import BytesIO
-            return BytesIO(content)
-        from io import StringIO
-        return StringIO(content)
-
-    def upload_fileobj(self, fileobj, target_path, overwrite=True):
-        if self.upload_fail_exc is not None:
-            raise self.upload_fail_exc
-        data = fileobj.read()
-        if isinstance(data, str):
-            data = data.encode('utf-8')
-        self.last_uploaded = (target_path, data)
-        return True
-
-    def remove(self, path):
-        if self.remove_fail_exc is not None:
-            raise self.remove_fail_exc
-        if path not in self.mapping and path not in self.file_contents:
-            raise FileNotFoundError('not found')
-        self.file_contents.pop(path, None)
-        self.mapping.pop(path, None)
-        return True
-
-
-class FakeClientOpen:
-    def __init__(self, content=None, raise_on_open=False):
-        self.content = content
-        self.raise_on_open = raise_on_open
-        self.open_calls = []
-
-    def open(self, path, mode='r'):
-        self.open_calls.append((path, mode))
-        if self.raise_on_open:
-            raise RuntimeError("open fail")
-        if isinstance(self.content, (bytes, bytearray)):
-            from io import BytesIO
-            return BytesIO(self.content)
-        from io import StringIO
-        return StringIO(self.content if self.content is not None else "")
-
-
-class FakeUploadClient:
-    def __init__(self, fail_times=0, fail_exc=None):
-        self.fail_times = fail_times
-        self.fail_exc = fail_exc
-        self.calls = 0
-        self.last_uploaded = None
-
-    def upload_fileobj(self, fileobj, target_path, overwrite=True):
-        self.calls += 1
-        data = fileobj.read()
-        if isinstance(data, str):
-            data = data.encode('utf-8')
-        self.last_uploaded = (target_path, data)
-        if self.calls <= self.fail_times:
-            if self.fail_exc is not None:
-                raise self.fail_exc
-            raise Exception('Locked or temporarily unavailable (423)')
-        return True
+def store(tmp_path):
+    """A local object store in a temporary directory."""
+    return RecordingStore(str(tmp_path / "media"))
 
 
 def snapshot_logging():

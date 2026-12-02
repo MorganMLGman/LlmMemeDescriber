@@ -16,10 +16,7 @@ Start the service using Docker:
 docker run --rm -p 8443:8443 \
   -e GOOGLE_GENAI_API_KEY="YOUR_API_KEY" \
   -e DATABASE_URL="postgresql://memes:password@your-postgres:5432/memes" \
-  -e WEBDAV_URL="https://example.com/remote.php/dav/files/user" \
-  -e WEBDAV_USERNAME="username" \
-  -e WEBDAV_PASSWORD="password" \
-  -e WEBDAV_PATH="/Path/To/Images" \
+  -v ./media:/media \
   morganmlg/llm-meme-describer
 ```
 
@@ -36,15 +33,17 @@ By default the web preview is available at **https://localhost:8443/**
 ## Useful endpoints 🔧
 - Web UI: GET /
 - Search by keywords: GET /memes/search/by-keywords?q=your+query&limit=20&offset=0
-- Meme details: GET /memes/{filename}
-- Thumbnail preview: GET /memes/{filename}/preview?size=600
-- Duplicate list: GET /memes/{filename}/duplicates
+- Meme details: GET /memes/{id}  (`id` is the SHA-256 of the file; the file name is only a label)
+- Thumbnail preview: GET /memes/{id}/preview?size=600
+- Duplicate list: GET /memes/{id}/duplicates
 - App stats: GET /api/stats
 
 ## Behavior & notes 💡
 - **Database-first approach**: All meme metadata (descriptions, OCR, perceptual hashes), users and tokens are stored in PostgreSQL.
-- **Automatic sync**: On startup and at regular intervals, the service scans WebDAV for new/removed images and updates the database.
-- **Previews cached**: Image and video thumbnails are cached locally for fast access; first video frame is extracted for videos.
+- **Storage**: Files live in an object store: a local directory (mount a volume at `/media`) or an S3 bucket. A meme is identified by the SHA-256 of its file, so the same picture added twice is one meme.
+- **Adding memes**: Upload from the web UI (the Upload button, or drop files on the grid), `POST /memes` (multipart, field `files`, e.g. `curl -F files=@cat.jpg -H "Authorization: Bearer <token>" https://host:8443/memes`), or put files into the store's `inbox/` folder (`./media/inbox/` with the local backend, `inbox/` in the bucket). The service ingests them (an `.mkv` is converted to mp4 first), describes them and removes inbox files afterwards; files it cannot use move to `rejected/`. A meme whose file is deleted from `originals/` is dropped at the next sync. Uploads are limited to `MAX_UPLOAD_BYTES` per file (default 100 MiB); put a reverse proxy limit on the whole request body too.
+- **Stateless container**: Everything that matters lives in PostgreSQL (metadata, users, tokens, the edited prompt) and the object store (files, thumbnails). `/data` is optional scratch space (search index, generated certificate): without a writable `/data` the container uses a temporary directory and rebuilds both at every start. Several instances can share one database and store; only one runs the sync cycle at a time. Sessions need Redis once there is more than one instance, and rate limits are counted per instance.
+- **Previews cached**: Thumbnails are generated on first use and kept in the object store under `previews/`; the first frame is used for videos.
 - **Full-text search**: Uses Whoosh indexing for fast searches across filename, description, keywords, and OCR text.
 - **Deduplication**: Automatically detects visually similar images using perceptual hashing.
 - **REST API**: Full REST API for programmatic access to metadata and metadata updates (category, keywords, description).
@@ -55,7 +54,7 @@ Main runtime options are provided as environment variables:
 **Required:**
 - `GOOGLE_GENAI_API_KEY` — API key for the generative model
 - `DATABASE_URL` — PostgreSQL URL, e.g. `postgresql://memes:password@postgres:5432/memes` (also readable from the Docker secret `database_url`)
-- `WEBDAV_URL`, `WEBDAV_USERNAME`, `WEBDAV_PASSWORD`, `WEBDAV_PATH` — remote storage details
+- Storage: nothing for the default local backend (mount a volume at `/media`). For S3: `STORAGE_BACKEND=s3`, `S3_BUCKET`, optionally `S3_PREFIX`, `S3_ENDPOINT_URL` (MinIO and other S3-compatible services), `S3_REGION`, `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` (also readable from Docker secrets; unset means the default AWS credential chain)
 
 **Optional (with defaults):**
 - `GOOGLE_GENAI_MODEL` — model id (default: `gemini-2.5-flash`)
@@ -137,7 +136,7 @@ In a browser, open `https://your-app.com`: you are redirected to `/login` and si
 The application uses **HTTPS exclusively** on port `8443`.
 
 #### Auto-generated Self-Signed Certificates (Default)
-If no certificate files are provided, the app automatically generates self-signed certificates on startup and stores them in `/data/certs/`. These are regenerated annually and suitable for:
+If no certificate files are provided, the app automatically generates self-signed certificates on startup and stores them in `/data/certs/` (a temporary directory when `/data` is not writable, so the certificate then changes at every start; provide your own certificate for a stable one). These are regenerated annually and suitable for:
 - Local development
 - Testing environments
 - Deployments behind a reverse proxy (e.g., Cloudflare, nginx, HAProxy)

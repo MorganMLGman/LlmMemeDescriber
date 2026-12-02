@@ -141,13 +141,13 @@ class TestOIDCWithOtherSettings:
         assert s.ssl_hostname == "app.example.com"
         assert s.oidc_enabled is True
 
-    def test_oidc_with_webdav_settings(self):
-        """OIDC mode can be combined with WebDAV settings."""
+    def test_oidc_with_s3_storage_settings(self):
+        """OIDC mode can be combined with an S3 storage backend."""
         s = create_oidc_settings({
-            'webdav_url': 'https://webdav.example.com',
-            'webdav_username': 'user',
-            'webdav_password': 'pass',
-            'webdav_path': '/memes',
+            'storage_backend': 's3',
+            's3_bucket': 'memes',
+            's3_access_key_id': 'key',
+            's3_secret_access_key': 'secret',
         })
-        assert s.webdav_url == "https://webdav.example.com"
+        assert s.s3_bucket == "memes"
         assert s.oidc_enabled is True

@@ -56,7 +56,7 @@ def rebuild_index(engine) -> None:
     logger.info("Rebuilding Whoosh search index...")
     try:
         with session_scope(engine) as session:
-            documents = [_document(m) for m in session.exec(select(Meme).where(Meme.status != 'removed')).all()]
+            documents = [_document(m) for m in session.exec(select(Meme)).all()]
     except Exception as e:
         logger.exception("Failed to rebuild index: %s", e)
         raise
@@ -89,7 +89,7 @@ def rebuild_index(engine) -> None:
 def _document(meme: Meme) -> dict:
     """Plain snapshot of the indexed fields, taken while the (possibly expired) ORM object is still usable."""
     return dict(
-        id=str(meme.id),
+        id=meme.id,
         filename=meme.filename or '',
         description=meme.description or '',
         category=meme.category or '',
@@ -116,7 +116,7 @@ def remove_memes_from_index(meme_ids) -> None:
 
 
 def sync_meme_in_index(meme: Meme) -> None:
-    """Make the index reflect `meme`: removed memes leave it, every other status is (re)indexed."""
+    """Make the index reflect `meme`."""
     sync_memes_in_index([meme])
 
 
@@ -138,19 +138,16 @@ def prepare_index_update(memes) -> IndexUpdate:
     """Snapshot what the index needs for `memes`, so the caller can do so before its commit (no lazy reloads of
     expired objects afterwards) and apply it after.
 
-    Removed memes leave the index, every other status is (re)indexed. A meme whose attributes can no longer be
-    read (e.g. deleted by a concurrent request) is skipped; the startup rebuild is the safety net.
+    A meme whose attributes can no longer be read (e.g. deleted by a concurrent request) is skipped; the startup
+    rebuild is the safety net.
     """
-    documents, gone = [], []
+    documents = []
     for meme in memes:
         try:
-            if meme.status == 'removed':
-                gone.append(str(meme.id))
-            else:
-                documents.append(_document(meme))
+            documents.append(_document(meme))
         except Exception as e:
             logger.warning("Skipping a meme in the search index update: %s", e)
-    return IndexUpdate(documents, gone)
+    return IndexUpdate(documents, [])
 
 
 def _write_index(documents: List[dict], remove_ids: List[str]) -> None:
@@ -244,7 +241,7 @@ def search_memes(query_text: str, limit: int = 50, offset: int = 0) -> List[dict
         memes = []
         for i, result in enumerate(results[offset : offset + limit]):
             memes.append({
-                'id': int(result['id']),
+                'id': result['id'],
                 'filename': result['filename'],
                 'description': result.get('description', ''),
                 'category': result.get('category', ''),

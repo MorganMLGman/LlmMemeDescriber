@@ -2,7 +2,8 @@ import os
 from typing import Optional
 
 from sqlmodel import Session, create_engine, select
-from sqlalchemy import func
+from sqlalchemy import func, text
+from sqlalchemy.pool import NullPool
 from alembic.config import Config
 from alembic import command
 import logging
@@ -10,7 +11,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 from .config import load_settings
-from .constants import DB_POOL_OVERFLOW, DB_POOL_SIZE
+from .constants import DB_POOL_OVERFLOW, DB_POOL_SIZE, MIGRATION_LOCK_KEY
 from .models import Meme
 
 
@@ -22,11 +23,18 @@ def run_migrations(database_url: str):
     alembic_cfg.set_main_option("sqlalchemy.url", postgres_url(database_url).replace("%", "%%"))  # ConfigParser interpolation
 
     logger.info("Running Alembic migrations to HEAD...")
+    # Instances starting together must not run the same migration at once: the first one migrates, the rest wait
+    # for it and then find nothing to do. The lock is session-level on a connection of its own.
+    lock = create_engine(postgres_url(database_url), poolclass=NullPool).connect().execution_options(isolation_level="AUTOCOMMIT")
     try:
-        command.upgrade(alembic_cfg, "head")
-    except Exception:
-        logger.exception("Database migration failed")
-        raise
+        lock.execute(text("SELECT pg_advisory_lock(:key)"), {"key": MIGRATION_LOCK_KEY})
+        try:
+            command.upgrade(alembic_cfg, "head")
+        except Exception:
+            logger.exception("Database migration failed")
+            raise
+    finally:
+        lock.close()  # closing the session releases the lock
     logger.info("Database migrations completed successfully")
 
 
@@ -69,13 +77,8 @@ def init_db(database_url: Optional[str] = None):
     return engine
 
 
-def get_meme_by_filename(session: Session, filename: str) -> Optional[Meme]:
-    """Get a single meme by filename."""
-    return session.exec(select(Meme).where(Meme.filename == filename)).first()
-
-
 def get_stats(session: Session) -> dict:
-    """Get aggregated statistics for all memes (excluding removed).
+    """Get aggregated statistics for all memes.
     
     Returns dict with keys: total, filled, pending, failed, unsupported, completion_percent
     """
@@ -83,7 +86,7 @@ def get_stats(session: Session) -> dict:
     statement = select(
         Meme.status,
         func.count(Meme.id).label("count")
-    ).where(Meme.status != 'removed').group_by(Meme.status)
+    ).group_by(Meme.status)
     
     results = session.exec(statement).all()
     stats = {

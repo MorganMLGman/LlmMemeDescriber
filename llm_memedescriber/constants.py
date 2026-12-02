@@ -1,16 +1,19 @@
 """Global constants for file type definitions."""
+import os
 from urllib.parse import unquote
 
 IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "webp", "gif", "bmp", "tiff"}
 VIDEO_EXTENSIONS = {"mp4", "webm", "mov", "mkv", "avi", "flv"}
 SUPPORTED_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
 
-INDEX_DIR = "/data/whoosh_index"
-CUSTOM_PROMPT_PATH = "/data/prompt.txt"
+# Scratch space: the search index (rebuilt from the database at every start) and a generated self-signed certificate.
+# Nothing in it has to survive a restart; mount a volume to keep the certificate stable between restarts.
+DATA_DIR = os.environ.get("DATA_DIR") or "/data"
+INDEX_DIR = os.path.join(DATA_DIR, "whoosh_index")
 
-CACHE_DIR = "/data/cache"
-PREVIEW_CACHE_METADATA = "/data/cache/cache_manifest.json"
-
+# Thumbnail widths the server will make: a requested size is rounded up to one of these, so the object store
+# holds a bounded number of previews per meme.
+PREVIEW_SIZES = (200, 400, 600, 800, 1200)
 PREVIEW_SIZE = 400
 PREVIEW_JPEG_QUALITY_IMAGE = 40
 PREVIEW_JPEG_QUALITY_VIDEO = 8
@@ -40,12 +43,17 @@ DUPLICATE_THRESHOLD = 15
 
 DEFAULT_PREVIEW_WORKERS = 8
 
-DEFAULT_STORAGE_WORKERS = 6
-DEFAULT_STORAGE_CONCURRENCY = 2
-
 CERT_REGENERATION_THRESHOLD_DAYS = 30
 
-def _get_extension(filename: str) -> str:
+# CA bundles that distributions export as SSL_CERT_FILE: they are not a server certificate and are ignored as one.
+SYSTEM_DEFAULT_SSL_PATHS = frozenset({
+    "/etc/ssl/certs/ca-certificates.crt",  # Debian/Ubuntu
+    "/etc/pki/tls/certs/ca-bundle.crt",    # CentOS/RHEL
+    "/etc/ssl/certs/ca-bundle.crt",        # OpenSUSE
+    "/etc/ssl/ca-bundle.pem",              # OpenSUSE
+})
+
+def get_extension(filename: str) -> str:
     """Extract file extension safely.
 
     Strips surrounding whitespace and treats leading-dot filenames (e.g. ".hiddenfile")
@@ -59,22 +67,49 @@ def _get_extension(filename: str) -> str:
 
 
 
+_MIME_TYPES = {
+    'jpg': 'image/jpeg',
+    'jpeg': 'image/jpeg',
+    'png': 'image/png',
+    'webp': 'image/webp',
+    'gif': 'image/gif',
+    'bmp': 'image/bmp',
+    'tiff': 'image/tiff',
+    'mp4': 'video/mp4',
+    'webm': 'video/webm',
+    'mov': 'video/quicktime',
+    'mkv': 'video/x-matroska',
+    'avi': 'video/x-msvideo',
+    'flv': 'video/x-flv',
+}
+
+
+def get_mime_type(ext: str) -> str:
+    """MIME type for a file extension (without the dot)."""
+    return _MIME_TYPES.get(ext.lower(), 'application/octet-stream')
+
+
 def is_supported(filename: str) -> bool:
     """Check if file format is supported."""
-    ext = _get_extension(filename)
+    ext = get_extension(filename)
     return ext in SUPPORTED_EXTENSIONS
 
 
 def is_image(filename: str) -> bool:
     """Check if file is an image."""
-    ext = _get_extension(filename)
+    ext = get_extension(filename)
     return ext in IMAGE_EXTENSIONS
 
 
 def is_video(filename: str) -> bool:
     """Check if file is a video."""
-    ext = _get_extension(filename)
+    ext = get_extension(filename)
     return ext in VIDEO_EXTENSIONS
+
+
+def is_meme_id(value: object) -> bool:
+    """Whether `value` has the shape of a meme id: the 64 lowercase hex characters of a SHA-256."""
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
 
 
 def sanitize_filename(filename: str) -> str:
@@ -100,6 +135,12 @@ def sanitize_filename(filename: str) -> str:
         raise ValueError("Invalid filename: empty after sanitization")
     
     return sanitized
+
+MIGRATION_LOCK_KEY = 0x4D454D46  # advisory-lock id held while migrating: instances starting together take turns
+SYNC_LOCK_KEY = 0x4D454D45  # advisory-lock id of the sync cycle: one instance at a time runs it
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+MAX_UPLOAD_FILES = 50  # files per POST /memes: each one costs hashing, a frame decode and several DB writes
+INBOX_SETTLE_SECONDS = 15  # an inbox file modified more recently may still be being copied in: wait for the next sync
 
 DB_POOL_SIZE = 20       # persistent connections per process
 DB_POOL_OVERFLOW = 20   # extra connections under burst; keep pool + overflow below Postgres max_connections (default 100)

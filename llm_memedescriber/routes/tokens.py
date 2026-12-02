@@ -62,13 +62,7 @@ def generate_api_token(request_body: TokenGenerateRequest, request: Request, eng
             session.add(user_token)
             session.commit()
             session.refresh(user_token)
-            
-            logger.info(f"API token generated for user {user_id}: {request_body.name}")
-
-            # Audit log
-            audit(engine, user_info, "CREATE_API_TOKEN", request=request, resource=str(user_token.id), resource_type="token", details=f"Token name: {request_body.name}")
-            
-            return TokenResponse(
+            created = TokenResponse(
                 id=user_token.id,
                 name=user_token.name,
                 token=token,  # Plain token - shown only once!
@@ -77,6 +71,10 @@ def generate_api_token(request_body: TokenGenerateRequest, request: Request, eng
     except Exception as e:
         logger.error(f"Failed to generate token: {e}")
         raise HTTPException(status_code=500, detail="Failed to generate token")
+
+    logger.info(f"API token generated for user {user_id}: {request_body.name}")
+    audit(engine, user_info, "CREATE_API_TOKEN", request=request, resource=str(created.id), resource_type="token", details=f"Token name: {request_body.name}")
+    return created
 
 
 @router.get("/api/tokens", tags=["auth"], response_model=List[TokenInfo])
@@ -142,18 +140,16 @@ def revoke_api_token(token_id: int, request: Request, engine: Engine = Depends(g
             token.revoked = True
             session.add(token)
             session.commit()
-            
-            logger.info(f"API token revoked for user {user_id}: {token.name}")
-
-            # Audit log
-            audit(engine, user_info, "REVOKE_API_TOKEN", request=request, resource=str(token_id), resource_type="token", details=f"Token name: {token.name}")
-            
-            return {"status": "revoked", "token_id": token_id}
+            token_name = token.name
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"Failed to revoke token: {e}")
         raise HTTPException(status_code=500, detail="Failed to revoke token")
+
+    logger.info(f"API token revoked for user {user_id}: {token_name}")
+    audit(engine, user_info, "REVOKE_API_TOKEN", request=request, resource=str(token_id), resource_type="token", details=f"Token name: {token_name}")
+    return {"status": "revoked", "token_id": token_id}
 
 
 @router.delete("/api/tokens/{token_id}", tags=["auth"])
@@ -180,15 +176,12 @@ def delete_api_token(token_id: int, request: Request, engine: Engine = Depends(g
             token_name = token.name
             session.delete(token)
             session.commit()
-            
-            logger.info(f"API token deleted for user {user_id}: {token_name}")
-
-            # Audit log
-            audit(engine, user_info, "DELETE_API_TOKEN", request=request, resource=str(token_id), resource_type="token", details=f"Token name: {token_name}")
-            
-            return {"status": "deleted", "token_id": token_id}
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"Failed to delete token: {e}")
         raise HTTPException(status_code=500, detail="Failed to delete token")
+
+    logger.info(f"API token deleted for user {user_id}: {token_name}")
+    audit(engine, user_info, "DELETE_API_TOKEN", request=request, resource=str(token_id), resource_type="token", details=f"Token name: {token_name}")
+    return {"status": "deleted", "token_id": token_id}

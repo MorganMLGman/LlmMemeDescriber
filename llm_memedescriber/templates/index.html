@@ -3,7 +3,7 @@
 {% block title %}Meme Describer{% endblock %}
 
 {% block extra_css %}
-<link rel="stylesheet" href="/static/style.css?v=5">
+<link rel="stylesheet" href="/static/style.css?v=8">
 {% endblock %}
 
 {% block search_bar %}
@@ -13,6 +13,7 @@
 
 {% block navbar_controls %}
 <button class="btn btn-sm btn-outline-light" onclick="startSyncJob()">Refresh</button>
+<button type="button" class="btn btn-sm btn-outline-light upload-btn" onclick="document.getElementById('uploadInput').click()">⬆️ Upload</button>
 <button type="button" class="btn btn-sm btn-outline-light" onclick="showPromptModal()">⚙️ Prompt</button>
 <button type="button" id="tokensBtn" class="btn btn-sm btn-outline-info" onclick="window.location.href='/tokens'" style="display: none;">🔑 Tokens</button>
 <button type="button" id="logoutBtn" class="btn btn-sm btn-outline-danger" onclick="logout()" style="display: none;">Logout</button>
@@ -20,12 +21,15 @@
 
 {% block navbar_controls_mobile %}
 <button class="btn btn-outline-primary w-100" onclick="startSyncJob()">🔄 Refresh</button>
+<button type="button" class="btn btn-outline-primary w-100 upload-btn" onclick="document.getElementById('uploadInput').click()">⬆️ Upload</button>
 <button type="button" class="btn btn-outline-primary w-100" onclick="showPromptModal()">⚙️ Prompt</button>
 <button type="button" id="tokensBtnMobile" class="btn btn-outline-info w-100" onclick="window.location.href='/tokens'" style="display: none;">🔑 Tokens</button>
 <button type="button" id="logoutBtnMobile" class="btn btn-outline-danger w-100" onclick="logout()" style="display: none;">Logout</button>
 {% endblock %}
 
 {% block content %}
+<input type="file" id="uploadInput" class="d-none" multiple accept="image/*,video/*,.mkv" onchange="handleUploadInput(this)">
+
 <!-- Stats & Actions -->
 <div class="row mb-4">
     <div class="col-md-12">
@@ -80,5 +84,5 @@
 
 
 {% block extra_scripts %}
-<script src="/static/app.js?v=8"></script>
+<script src="/static/app.js?v=9"></script>
 {% endblock %}

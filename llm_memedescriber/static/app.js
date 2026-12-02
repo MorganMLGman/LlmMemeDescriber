@@ -1,5 +1,7 @@
 const API_URL = '';
 let currentMemeId = null;
+let currentMemeFilename = null;
+let currentMemeIsVideo = false;
 let allMemes = [];
 let filteredMemes = [];
 let displayedMemes = [];
@@ -58,7 +60,8 @@ function escapeHtml(text) {
     if (!text) return '';
     const div = document.createElement('div');
     div.textContent = text;
-    return div.innerHTML;
+    // Also escape quotes: the result is interpolated into double-quoted HTML attributes (alt, title)
+    return div.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 async function loadMemes() {
@@ -220,18 +223,9 @@ function updateSyncButtonStatus(status) {
     if (!refreshBtn) return;
 
     const operation = status.operation;
-    const progress = status.progress || {};
 
     if (operation === 'syncing') {
         refreshBtn.textContent = '⏳ Syncing...';
-    } else if (operation === 'transcoding') {
-        const transcoded = progress.transcoded || 0;
-        const total = progress.total || 0;
-        if (total > 0) {
-            refreshBtn.textContent = `⏳ Transcoding MKVs (${transcoded}/${total})`;
-        } else {
-            refreshBtn.textContent = '⏳ Scanning for MKVs...';
-        }
     } else if (operation === 'completed') {
         refreshBtn.textContent = '✓ Complete';
         // Will be reset to "Refresh" in finally block
@@ -288,17 +282,6 @@ async function startSyncJob() {
             successMessage += `. Rate limit reached - will retry automatically on next cycle.`;
         }
 
-        // Add MKV transcoding details if present
-        if (data.result && data.result.mkv_transcoding) {
-            const mkv = data.result.mkv_transcoding;
-            if (mkv.total_found > 0) {
-                successMessage += `\n\nMKV Transcoding:\nFound: ${mkv.total_found}, Transcoded: ${mkv.transcoded}`;
-                if (mkv.failed > 0) {
-                    successMessage += `, Failed: ${mkv.failed}`;
-                }
-            }
-        }
-
         showAlert(successMessage, 'success');
 
         // Reload memes after sync
@@ -318,6 +301,122 @@ async function startSyncJob() {
         refreshBtn.textContent = 'Refresh';
     }
 }
+
+// ======================== Upload ========================
+
+let isUploading = false;
+
+function setUploadButtonsState(uploading) {
+    document.querySelectorAll('.upload-btn').forEach(btn => {
+        btn.disabled = uploading;
+        btn.textContent = uploading ? '⏳ Uploading...' : (btn.dataset.label || btn.textContent);
+    });
+}
+
+function showUploadSummary(results) {
+    const count = status => results.filter(r => r.status === status).length;
+    // 'rejected' files can never be added; 'failed' ones hit a storage problem and can be sent again
+    const rejected = results.filter(r => r.status === 'rejected' || r.status === 'failed');
+    const summary = `Added ${count('created')}, already in the library ${count('exists')}, ` +
+        `queued ${count('queued')}, rejected ${count('rejected')}, failed ${count('failed')}`;
+    const lines = rejected.map(r => `<div class="small">${escapeHtml(r.filename)}: ${escapeHtml(r.error || r.status)}</div>`);
+
+    const alertEl = document.createElement('div');
+    alertEl.className = `alert ${rejected.length ? 'alert-warning' : 'alert-success'} alert-dismissible fade show position-fixed top-0 start-50 translate-middle-x mt-3`;
+    alertEl.style.zIndex = '9999';
+    alertEl.style.maxWidth = '90vw';
+    alertEl.innerHTML = `
+        <div>${escapeHtml(summary)}</div>${lines.join('')}
+        <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+    `;
+    document.body.appendChild(alertEl);
+    setTimeout(() => alertEl.remove(), rejected.length ? 15000 : 5000);
+}
+
+async function uploadFiles(fileList) {
+    const files = Array.from(fileList || []);
+    if (files.length === 0 || isUploading) return;
+
+    isUploading = true;
+    setUploadButtonsState(true);
+    showAlert(`Uploading ${files.length} file(s)...`, 'success');
+
+    try {
+        const formData = new FormData();
+        files.forEach(file => formData.append('files', file));
+
+        // No Content-Type header: the browser sets the multipart boundary itself
+        const response = await fetch('/memes', { method: 'POST', body: formData });
+
+        if (response.status === 429) {
+            showRateLimitWarning();
+            showError('Rate limit reached. Try uploading again in a moment.');
+            return;
+        }
+        if (!response.ok) {
+            let detail = response.statusText;
+            try {
+                const body = await response.json();
+                if (body.detail) detail = typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail);
+            } catch (e) {
+                // Non-JSON error body: keep the status text
+            }
+            const hint = response.status === 413 ? ' (too large, try fewer or smaller files)' : '';
+            showError(`Upload failed: ${response.status} ${detail}${hint}`);
+            return;
+        }
+
+        const data = await response.json();
+        showUploadSummary(data.results || []);
+        await loadMemes();
+    } catch (error) {
+        console.error('Error during upload:', error);
+        showError(`Upload failed: ${error.message}`);
+    } finally {
+        isUploading = false;
+        setUploadButtonsState(false);
+    }
+}
+
+function handleUploadInput(input) {
+    uploadFiles(input.files);
+    input.value = '';  // Allow choosing the same file again
+}
+
+function setupDropZone() {
+    const zone = document.getElementById('memesContainer');
+    if (!zone) return;
+
+    const hasFiles = e => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+    let depth = 0;  // dragenter/dragleave also fire for child elements
+
+    zone.addEventListener('dragenter', e => {
+        if (!hasFiles(e)) return;
+        e.preventDefault();
+        depth++;
+        zone.classList.add('drag-over');
+    });
+    zone.addEventListener('dragover', e => {
+        if (hasFiles(e)) e.preventDefault();  // required to allow the drop
+    });
+    zone.addEventListener('dragleave', e => {
+        if (!hasFiles(e)) return;
+        depth = Math.max(0, depth - 1);
+        if (depth === 0) zone.classList.remove('drag-over');
+    });
+    zone.addEventListener('drop', e => {
+        if (!hasFiles(e)) return;
+        e.preventDefault();  // otherwise the browser navigates to the dropped file
+        depth = 0;
+        zone.classList.remove('drag-over');
+        uploadFiles(e.dataTransfer.files);
+    });
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+    document.querySelectorAll('.upload-btn').forEach(btn => { btn.dataset.label = btn.textContent; });
+    setupDropZone();
+});
 
 async function fetchMoreFromAPI() {
     if (isLoading) return;
@@ -455,16 +554,16 @@ function renderDisplayedMemes() {
                 <div class="card meme-card h-100 position-relative">
                     ${(meme.duplicate_group_id && meme.is_false_positive !== true) ? 
                         `<div class="position-absolute top-0 end-0 m-2">
-                            <button class="btn btn-sm btn-warning" onclick="openDeduplicationPanel('${escapeHtml(meme.filename)}')" 
+                            <button class="btn btn-sm btn-warning" onclick="openDeduplicationPanel('${meme.id}')" 
                                     style="padding: 2px 6px; font-size: 12px;">⚠️ Similar</button>
                         </div>` : ''}
-                    <img src="/memes/${encodeURIComponent(meme.filename)}/preview" 
+                    <img src="/memes/${meme.id}/preview" 
                          class="card-img-top cursor-pointer" 
                          style="height: 300px; object-fit: contain; background: #f8f9fa; cursor: pointer;"
-                         alt="${meme.filename}"
-                         data-bs-toggle="modal" data-bs-target="#memeModal" data-meme-filename="${meme.filename}"
+                         alt="${escapeHtml(meme.filename)}"
+                         data-bs-toggle="modal" data-bs-target="#memeModal" data-meme-id="${meme.id}"
                          onerror="this.src='/static/placeholder.png'">
-                    <div class="card-body d-flex flex-column cursor-pointer" data-bs-toggle="modal" data-bs-target="#memeModal" data-meme-filename="${meme.filename}">
+                    <div class="card-body d-flex flex-column cursor-pointer" data-bs-toggle="modal" data-bs-target="#memeModal" data-meme-id="${meme.id}">
                         <h6 class="card-title text-truncate">${escapeHtml(meme.filename)}</h6>
                         <p class="card-text mb-2 small flex-grow-1">
                             ${escapeHtml((meme.description || '').substring(0, 100))}...
@@ -581,8 +680,8 @@ function clearSearch() {
     loadMoreMemes();
 }
 
-async function viewMeme(memeFilename) {
-    currentMemeId = memeFilename;
+async function viewMeme(memeId) {
+    currentMemeId = memeId;
     
     // Show loading state
     const memePreview = document.getElementById('memePreview');
@@ -596,7 +695,7 @@ async function viewMeme(memeFilename) {
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 10000);
         
-        const response = await fetch(`/memes/${encodeURIComponent(memeFilename)}`, { signal: controller.signal });
+        const response = await fetch(`/memes/${memeId}`, { signal: controller.signal });
         clearTimeout(timeout);
         
         if (!response.ok) throw new Error('Meme not found');
@@ -604,16 +703,18 @@ async function viewMeme(memeFilename) {
         const meme = await response.json();
         
         // Race condition check: if user closed modal or opened another meme, abort
-        if (currentMemeId !== memeFilename) {
+        if (currentMemeId !== memeId) {
             console.log('viewMeme: aborted due to meme change');
             return;
         }
         
         const titleEl = document.getElementById('memeTitle');
-        titleEl.textContent = escapeHtml(meme.filename);
+        titleEl.textContent = meme.filename;
         titleEl.setAttribute('title', meme.filename);
 
-        const isVideo = /\.(mp4|webm|mov|mkv|avi|flv)$/i.test(meme.filename);
+        const isVideo = (meme.content_type || '').startsWith('video/');
+        currentMemeFilename = meme.filename;
+        currentMemeIsVideo = isVideo;
         const imageElement = document.getElementById('memeImage');
         const videoElement = document.getElementById('memeVideo');
         const videoSource = document.getElementById('memeVideoSource');
@@ -622,17 +723,8 @@ async function viewMeme(memeFilename) {
             imageElement.style.display = 'none';
             videoElement.style.display = 'block';
 
-            videoSource.src = `/memes/${encodeURIComponent(memeFilename)}/download`;
-
-            const ext = meme.filename.split('.').pop().toLowerCase();
-            const mimeTypes = {
-                'mp4': 'video/mp4',
-                'webm': 'video/webm',
-                'mkv': 'video/x-matroska',
-                'avi': 'video/x-msvideo',
-                'flv': 'video/x-flv'
-            };
-            videoSource.type = mimeTypes[ext] || 'video/mp4';
+            videoSource.src = `/memes/${memeId}/download`;
+            videoSource.type = meme.content_type;
             videoElement.load();
             // Auto-play the video
             try {
@@ -643,7 +735,7 @@ async function viewMeme(memeFilename) {
         } else {
             videoElement.style.display = 'none';
             imageElement.style.display = 'block';
-            imageElement.src = `/memes/${encodeURIComponent(memeFilename)}/preview?size=600`;
+            imageElement.src = `/memes/${memeId}/preview?size=600`;
         }
         
         // Show memePreview, hide loading spinner
@@ -768,25 +860,30 @@ function removeKeyword(idx) {
     renderKeywordBadges();
 }
 
-    function openMemeDetail(filename) {
+    function openMemeDetail(memeId) {
         try {
             // Open modal and load meme data
             const modalElement = document.getElementById('memeModal');
             const modal = bootstrap.Modal.getOrCreateInstance(modalElement);
             modal.show();
-            viewMeme(filename);
+            viewMeme(memeId);
         } catch (e) {
-            console.error('Unable to open meme detail for', filename, e);
+            console.error('Unable to open meme detail for', memeId, e);
             showError('Failed to open meme details');
         }
     }
 
-    async function openMemeSimplePreview(filename) {
+    async function openMemeSimplePreview(memeId) {
         try {
+            // Callers (share link list) only know the id, so fetch the name and content type.
+            const metaResponse = await fetch(`/memes/${memeId}`);
+            if (!metaResponse.ok) throw new Error('Meme not found');
+            const meme = await metaResponse.json();
+
             const modalElement = document.getElementById('memeSimplePreviewModal');
             const modal = bootstrap.Modal.getOrCreateInstance(modalElement);
             
-            document.getElementById('simpleMemeTitle').textContent = filename;
+            document.getElementById('simpleMemeTitle').textContent = meme.filename;
             
             const imgEl = document.getElementById('simpleMemeImage');
             const vidEl = document.getElementById('simpleMemeVideo');
@@ -800,16 +897,11 @@ function removeKeyword(idx) {
             
             modal.show();
             
-            const isVideo = /\.(mp4|webm|mov|mkv|avi|flv)$/i.test(filename);
+            const isVideo = (meme.content_type || '').startsWith('video/');
             
             if (isVideo) {
-                vidSource.src = `/memes/${encodeURIComponent(filename)}/download`;
-                const ext = filename.split('.').pop().toLowerCase();
-                const mimeTypes = {
-                    'mp4': 'video/mp4', 'webm': 'video/webm', 'mkv': 'video/x-matroska',
-                    'avi': 'video/x-msvideo', 'flv': 'video/x-flv'
-                };
-                vidSource.type = mimeTypes[ext] || 'video/mp4';
+                vidSource.src = `/memes/${memeId}/download`;
+                vidSource.type = meme.content_type;
                 
                 vidEl.oncanplay = () => {
                     loadingEl.style.display = 'none';
@@ -827,11 +919,11 @@ function removeKeyword(idx) {
                     showError('Failed to load image preview');
                 };
                 // Use large preview
-                imgEl.src = `/memes/${encodeURIComponent(filename)}/preview?size=800`;
+                imgEl.src = `/memes/${memeId}/preview?size=800`;
             }
             
         } catch (e) {
-            console.error('Unable to open simple preview for', filename, e);
+            console.error('Unable to open simple preview for', memeId, e);
             showError('Failed to open preview');
         }
     }
@@ -853,7 +945,7 @@ async function retryDescriptionGeneration() {
         imageEl.style.display = 'none';
         videoEl.style.display = 'none';
         
-        const response = await fetch(`/memes/${encodeURIComponent(currentMemeId)}/force-description`, {
+        const response = await fetch(`/memes/${currentMemeId}/force-description`, {
             method: 'POST',
             headers: {'Content-Type': 'application/json'}
         });
@@ -902,7 +994,7 @@ async function saveMeme() {
     const description = document.getElementById('memeDescription').value;
     
     try {
-        const response = await fetch(`/memes/${encodeURIComponent(currentMemeId)}`, {
+        const response = await fetch(`/memes/${currentMemeId}`, {
             method: 'PATCH',
             headers: getSecurityHeaders(),
             body: JSON.stringify({category, keywords, description})
@@ -922,10 +1014,10 @@ async function saveMeme() {
 function downloadMeme() {
     if (!currentMemeId) return;
     
-    const downloadUrl = `/memes/${encodeURIComponent(currentMemeId)}/download`;
+    const downloadUrl = `/memes/${currentMemeId}/download`;
     const link = document.createElement('a');
     link.href = downloadUrl;
-    link.download = currentMemeId;
+    link.download = currentMemeFilename || currentMemeId;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -934,18 +1026,18 @@ function downloadMeme() {
 async function copyMemeToClipboard() {
     if (!currentMemeId) return;
 
-    const isVideo = /\.(mp4|webm|mov|mkv|avi|flv)$/i.test(currentMemeId);
+    const isVideo = currentMemeIsVideo;
 
     // Helper to get signed share link (now only used for videos)
     async function getShareLink() {
         try {
-            const resp = await fetch(`/memes/${encodeURIComponent(currentMemeId)}/share-link`);
+            const resp = await fetch(`/memes/${currentMemeId}/share-link`);
             if (!resp.ok) throw new Error('Failed to generate share link');
             const data = await resp.json();
             return data.url;
         } catch (e) {
             console.error('Error fetching share link:', e);
-            return window.location.origin + `/memes/${encodeURIComponent(currentMemeId)}/download`;
+            return window.location.origin + `/memes/${currentMemeId}/download`;
         }
     }
 
@@ -964,7 +1056,7 @@ async function copyMemeToClipboard() {
 
     // Try to copy image data
     try {
-        const downloadUrl = `/memes/${encodeURIComponent(currentMemeId)}/download`;
+        const downloadUrl = `/memes/${currentMemeId}/download`;
         const response = await fetch(downloadUrl);
         if (!response.ok) throw new Error('Failed to fetch image data');
         const originalBlob = await response.blob();
@@ -1092,7 +1184,8 @@ function showRateLimitWarning() {
 function escapeHtml(text) {
     const div = document.createElement('div');
     div.textContent = text;
-    return div.innerHTML;
+    // Also escape quotes: the result is interpolated into double-quoted HTML attributes (alt, title)
+    return div.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 function formatBytes(bytes) {
@@ -1118,13 +1211,13 @@ async function getPhashStatus() {
     }
 }
 
-async function recalculatePhash(filename) {
+async function recalculatePhash(memeId) {
     if (!confirm('Recalculate perceptual hash for this meme? This may take a moment.')) {
         return;
     }
     
     try {
-        const response = await fetch(`/memes/${encodeURIComponent(filename)}/recalculate-phash`, {
+        const response = await fetch(`/memes/${memeId}/recalculate-phash`, {
             method: 'POST'
         });
         
@@ -1142,9 +1235,12 @@ async function recalculatePhash(filename) {
     }
 }
 
-async function openDeduplicationPanel(filename) {
+// id -> display name for the rows of the open deduplication panel (used in confirm dialogs)
+let dedupNames = {};
+
+async function openDeduplicationPanel(memeId) {
     try {
-        const response = await fetch(`/memes/${encodeURIComponent(filename)}/duplicates`);
+        const response = await fetch(`/memes/${memeId}/duplicates`);
         const data = await response.json();
         
         if (!data.duplicates || data.duplicates.length === 0) {
@@ -1155,6 +1251,7 @@ async function openDeduplicationPanel(filename) {
         const modalContent = document.getElementById('deduplicationContent');
 
         const allMemes = [data.primary, ...data.duplicates];
+        dedupNames = Object.fromEntries(allMemes.map(m => [m.id, m.filename]));
 
         let html = '';
         html += '<div class="dedup-panel">';
@@ -1176,20 +1273,20 @@ async function openDeduplicationPanel(filename) {
 
             html += '<tr>';
             html += `<td class="align-middle text-center">`;
-            html += `<input class="form-check-input" type="radio" name="primaryMeme" value="${escapeHtml(meme.filename)}" ${isPrimary ? 'checked' : ''}>`;
+            html += `<input class="form-check-input" type="radio" name="primaryMeme" value="${meme.id}" ${isPrimary ? 'checked' : ''}>`;
             html += `</td>`;
 
             html += '<td class="align-middle">';
             html += `<div class="d-flex align-items-center gap-3">`;
             html += `<img src="${meme.preview_url}" style="height:60px; width:80px; object-fit:cover; border-radius:6px;" alt="preview">`;
             html += `<div class="flex-grow-1">`;
-            html += `<a href="#" onclick="openMemeDetail('${escapeHtml(meme.filename)}'); return false;" class="fw-semibold">${escapeHtml(truncateFilename(meme.filename, 60))}</a>`;
+            html += `<a href="#" onclick="openMemeDetail('${meme.id}'); return false;" class="fw-semibold">${escapeHtml(truncateFilename(meme.filename, 60))}</a>`;
             html += `<div class="small text-muted">${escapeHtml(meme.path || '')}</div>`;
             if (!isPrimary) {
                 html += `<div class="mt-1 d-flex align-items-center gap-2">`;
                 html += `<span class="badge bg-info">Match: ${similarityPercent}%</span>`;
                 html += `<div class="form-check form-check-inline mb-0">`;
-                html += `<input class="form-check-input" type="checkbox" name="includeMeta" value="${escapeHtml(meme.filename)}" id="meta${idx}" checked>`;
+                html += `<input class="form-check-input" type="checkbox" name="includeMeta" value="${meme.id}" id="meta${idx}" checked>`;
                 html += `<label class="form-check-label small" for="meta${idx}">Include metadata</label>`;
                 html += `</div>`;
                 html += `</div>`;
@@ -1201,8 +1298,8 @@ async function openDeduplicationPanel(filename) {
 
             html += '<td class="align-middle">';
             html += `<div class="d-flex gap-2 justify-content-end">`;
-            html += `<button class="btn btn-sm btn-danger" onclick="deleteDuplicateRow('${escapeHtml(meme.filename)}')">Delete</button>`;
-            html += `<button class="btn btn-sm btn-primary" onclick="mergeSingleDuplicate('${escapeHtml(meme.filename)}')">Merge</button>`;
+            html += `<button class="btn btn-sm btn-danger" onclick="deleteDuplicateRow('${meme.id}')">Delete</button>`;
+            html += `<button class="btn btn-sm btn-primary" onclick="mergeSingleDuplicate('${meme.id}')">Merge</button>`;
             html += `</div>`;
             html += '</td>';
             html += '</tr>';
@@ -1211,8 +1308,8 @@ async function openDeduplicationPanel(filename) {
         html += '</tbody></table></div>';
 
         html += '<div class="mt-3 d-flex gap-2 justify-content-start">';
-        html += `<button class="btn btn-danger" onclick="confirmMergeDuplicates('${escapeHtml(filename)}')">Merge Selected</button>`;
-        html += `<button class="btn btn-warning" onclick="markNotDuplicate('${escapeHtml(filename)}')">Mark as Not Duplicate</button>`;
+        html += `<button class="btn btn-danger" onclick="confirmMergeDuplicates('${memeId}')">Merge Selected</button>`;
+        html += `<button class="btn btn-warning" onclick="markNotDuplicate('${memeId}')">Mark as Not Duplicate</button>`;
         html += `<button class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>`;
         html += '</div>';
 
@@ -1237,7 +1334,7 @@ async function openDeduplicationPanel(filename) {
     }
 }
 
-async function confirmMergeDuplicates(oldPrimaryFilename) {
+async function confirmMergeDuplicates(oldPrimaryId) {
     // Cache DOM queries
     const primaryRadios = document.querySelectorAll('input[name="primaryMeme"]');
     const selectedPrimary = document.querySelector('input[name="primaryMeme"]:checked')?.value;
@@ -1250,11 +1347,11 @@ async function confirmMergeDuplicates(oldPrimaryFilename) {
     const checked = Array.from(document.querySelectorAll('input.select-dup:checked'))
         .map(cb => cb.value);
 
-    const duplicateFilenames = checked.filter(f => f !== selectedPrimary);
+    const duplicateIds = checked.filter(f => f !== selectedPrimary);
 
-    if (duplicateFilenames.length === 0) {
-        const allFilenames = Array.from(primaryRadios).map(rb => rb.value);
-        const fallback = allFilenames.filter(f => f !== selectedPrimary);
+    if (duplicateIds.length === 0) {
+        const allIds = Array.from(primaryRadios).map(rb => rb.value);
+        const fallback = allIds.filter(f => f !== selectedPrimary);
         if (fallback.length === 0) {
             showAlert('Nothing to merge - only one meme in group', 'error');
             return;
@@ -1262,9 +1359,9 @@ async function confirmMergeDuplicates(oldPrimaryFilename) {
         if (!confirm('No rows selected — delete ALL ' + fallback.length + ' duplicate file(s)? This cannot be undone.')) {
             return;
         }
-        duplicateFilenames.splice(0, duplicateFilenames.length, ...fallback);
+        duplicateIds.splice(0, duplicateIds.length, ...fallback);
     } else {
-        if (!confirm('Delete ' + duplicateFilenames.length + ' selected duplicate file(s)? This cannot be undone.')) {
+        if (!confirm('Delete ' + duplicateIds.length + ' selected duplicate file(s)? This cannot be undone.')) {
             return;
         }
     }
@@ -1273,14 +1370,14 @@ async function confirmMergeDuplicates(oldPrimaryFilename) {
         .map(cb => cb.value)
         .filter(fn => fn !== selectedPrimary);
 
-    await mergeDuplicates(selectedPrimary, duplicateFilenames, metadataSources);
+    await mergeDuplicates(selectedPrimary, duplicateIds, metadataSources);
 }
 
-async function mergeDuplicates(primaryFilename, duplicateFilenames, metadataSources) {
+async function mergeDuplicates(primaryId, duplicateIds, metadataSources) {
     try {
         const body = {
-            primary_filename: primaryFilename,
-            duplicate_filenames: duplicateFilenames,
+            primary_id: primaryId,
+            duplicate_ids: duplicateIds,
             merge_metadata: true
         };
         if (Array.isArray(metadataSources) && metadataSources.length > 0) {
@@ -1324,9 +1421,9 @@ async function mergeDuplicates(primaryFilename, duplicateFilenames, metadataSour
     }
 }
 
-function deleteDuplicateRow(filename) {
-    if (!confirm('Delete "' + filename + '" permanently?')) return;
-    fetch(`/memes/${encodeURIComponent(filename)}`, { 
+function deleteDuplicateRow(memeId) {
+    if (!confirm('Delete "' + (dedupNames[memeId] || memeId) + '" permanently?')) return;
+    fetch(`/memes/${memeId}`, { 
         method: 'DELETE',
         headers: getSecurityHeaders()
     })
@@ -1335,7 +1432,7 @@ function deleteDuplicateRow(filename) {
             showAlert('File deleted', 'success');
             const rows = Array.from(document.querySelectorAll('input.select-dup'));
             for (const cb of rows) {
-                if (cb.value === filename) {
+                if (cb.value === memeId) {
                     cb.closest('tr')?.remove();
                     break;
                 }
@@ -1345,7 +1442,7 @@ function deleteDuplicateRow(filename) {
         .catch(err => { console.error(err); showAlert('Failed to delete', 'error'); });
 }
 
-async function mergeSingleDuplicate(filename) {
+async function mergeSingleDuplicate(memeId) {
     // Cache DOM queries
     const primaryRadios = document.querySelectorAll('input[name="primaryMeme"]');
     const selectedPrimary = document.querySelector('input[name="primaryMeme"]:checked')?.value;
@@ -1353,25 +1450,25 @@ async function mergeSingleDuplicate(filename) {
     
     if (!primary) { showAlert('No primary selected', 'error'); return; }
 
-    if (!confirm('Merge "' + filename + '" into "' + primary + '"?')) return;
+    if (!confirm('Merge "' + (dedupNames[memeId] || memeId) + '" into "' + (dedupNames[primary] || primary) + '"?')) return;
 
-    const metaCheckbox = Array.from(document.querySelectorAll('input[name="includeMeta"]')).find(cb => cb.value === filename);
-    const metadataSources = metaCheckbox && metaCheckbox.checked ? [filename] : [];
+    const metaCheckbox = Array.from(document.querySelectorAll('input[name="includeMeta"]')).find(cb => cb.value === memeId);
+    const metadataSources = metaCheckbox && metaCheckbox.checked ? [memeId] : [];
 
-    await mergeDuplicates(primary, [filename], metadataSources);
+    await mergeDuplicates(primary, [memeId], metadataSources);
 }
 
 function cssEscape(s) {
     return s.replace(/"/g, '\\"').replace(/'/g, "\\'");
 }
 
-async function markNotDuplicate(filename) {
+async function markNotDuplicate(memeId) {
     if (!confirm('Mark this meme as not a duplicate? It will not appear in duplicate groups.')) {
         return;
     }
     
     try {
-        const response = await fetch(`/memes/${encodeURIComponent(filename)}/mark-not-duplicate`, {
+        const response = await fetch(`/memes/${memeId}/mark-not-duplicate`, {
             method: 'POST'
         });
         
@@ -1416,7 +1513,7 @@ async function showDuplicatesList() {
                 html += `<p class="small text-truncate mb-1" title="${escapeHtml(meme.filename)}">`;
                 html += `${escapeHtml(meme.filename.substring(0, 30))}${meme.filename.length > 30 ? '...' : ''}`;
                 html += `</p>`;
-                html += `<button class="btn btn-xs btn-sm btn-warning" onclick="openMemeDetail('${escapeHtml(meme.filename)}')">View</button>`;
+                html += `<button class="btn btn-xs btn-sm btn-warning" onclick="openMemeDetail('${meme.id}')">View</button>`;
                 html += `</div></div>`;
             });
             
@@ -1471,7 +1568,7 @@ function showDeduplicationModal() {
 async function markRemoved() {
     if (!currentMemeId) return;
     try {
-        const response = await fetch(`/memes/${encodeURIComponent(currentMemeId)}`, {
+        const response = await fetch(`/memes/${currentMemeId}`, {
             method: 'DELETE'
         });
         if (response.ok) {
@@ -1652,9 +1749,9 @@ document.addEventListener('DOMContentLoaded', function() {
             // Get the button/element that triggered the modal
             const button = event.relatedTarget;
             if (button) {
-                const filename = button.getAttribute('data-meme-filename');
-                if (filename) {
-                    viewMeme(filename);
+                const memeId = button.getAttribute('data-meme-id');
+                if (memeId) {
+                    viewMeme(memeId);
                 }
             }
         });

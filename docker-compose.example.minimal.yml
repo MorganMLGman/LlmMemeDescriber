@@ -8,16 +8,15 @@ services:
     
     volumes:
       - ./data:/data
+      - ./media:/media   # drop new files into ./media/inbox/
     
     environment:
       GOOGLE_GENAI_MODEL: "gemini-3-flash-preview"
       GOOGLE_GENAI_API_KEY: "YOUR_GOOGLE_GENAI_API_KEY_HERE"
       DATABASE_URL: "postgresql://memes:change-me@postgres:5432/memes"
       
-      WEBDAV_URL: "https://example.com/remote.php/dav/files/user"
-      WEBDAV_USERNAME: "your_username"
-      WEBDAV_PASSWORD: "your_password"
-      WEBDAV_PATH: "/Path/To/Images"
+      STORAGE_BACKEND: "local"
+      MEDIA_DIR: "/media"
       RUN_INTERVAL: "15min"
       TIMEZONE: "UTC"
 

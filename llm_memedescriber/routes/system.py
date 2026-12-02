@@ -26,9 +26,9 @@ def health_check():
 @router.post("/sync", tags=["sync"])
 @limiter.limit("5/minute")
 def trigger_sync(request: Request, user_info: Dict = Depends(require_auth), engine: Engine = Depends(get_engine), app_instance: Any = Depends(get_app_instance)):
-    """Manually trigger a sync job to check for new/removed memes from WebDAV and transcode existing MKVs. REQUIRES AUTHENTICATION.
+    """Manually trigger a sync job: ingest the inbox, drop memes whose file is gone, describe what is undescribed. REQUIRES AUTHENTICATION.
 
-    Returns dict with added, removed, saved, failed, unfilled, unsupported counts, plus mkv_transcoding stats.
+    Returns dict with added, removed, rejected, saved, failed, unfilled, unsupported counts.
     """
     try:
         if app_instance is None:
@@ -39,24 +39,9 @@ def trigger_sync(request: Request, user_info: Dict = Depends(require_auth), engi
 
         result = app_instance.sync_and_process()
 
-        # Extract MKV transcoding stats if present
-        mkv_stats = result.get('mkv_transcoding', {})
-        mkv_found = mkv_stats.get('total_found', 0)
-        mkv_transcoded = mkv_stats.get('transcoded', 0)
-        mkv_failed = mkv_stats.get('failed', 0)
-
-        # Build response message
-        message_parts = ["Sync completed"]
-        if mkv_found > 0:
-            message_parts.append(
-                f"Transcoded {mkv_transcoded}/{mkv_found} MKV files"
-            )
-            if mkv_failed > 0:
-                message_parts.append(f"({mkv_failed} failed)")
-
         return {
             "status": "completed",
-            "message": "; ".join(message_parts),
+            "message": "Sync completed",
             "result": result
         }
     except Exception as e:
@@ -104,10 +89,10 @@ def get_stats_endpoint(user_info: Dict = Depends(require_auth), engine: Engine =
 
 
 @router.get("/api/prompt", tags=["config"])
-def get_prompt(user_info: Dict = Depends(require_auth)):
+def get_prompt(user_info: Dict = Depends(require_auth), engine: Engine = Depends(get_engine)):
     """Get current prompt (custom or default). REQUIRES AUTHENTICATION."""
     try:
-        text, source = load_prompt()
+        text, source = load_prompt(engine)
     except Exception as exc:
         logger.exception("Failed to read default prompt: %s", exc)
         raise HTTPException(status_code=500, detail="Failed to load prompt")
@@ -123,11 +108,11 @@ def save_prompt(request: Request, request_body: dict, user_info: Dict = Depends(
         raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
     try:
-        save_custom_prompt(prompt)
+        save_custom_prompt(engine, prompt)
         logger.info("Custom prompt saved successfully by user %s", user_info.get('sub'))
         
         # Audit log
-        audit(engine, user_info, "UPDATE_PROMPT", request=request, resource="prompt.txt", details={"length": len(prompt)})
+        audit(engine, user_info, "UPDATE_PROMPT", request=request, resource="prompt", details={"length": len(prompt)})
         
         return {"status": "saved", "source": "custom"}
     except Exception as exc:

@@ -7,11 +7,13 @@ from argon2 import PasswordHasher
 from sqlmodel import Session, select
 
 from llm_memedescriber import auth
-from llm_memedescriber.models import FileShareToken
+from llm_memedescriber.models import FileShareToken, Meme
 from llm_memedescriber.routes import sharing
+from tests._helpers import make_meme, meme_id
 
 NOW = datetime.datetime.now(datetime.timezone.utc)
 CHEAP = PasswordHasher(time_cost=1, memory_cost=8, parallelism=1)
+NAMES = ("a.jpg", "b.jpg", "other.jpg")
 
 
 @pytest.fixture
@@ -28,25 +30,29 @@ def argon_calls(monkeypatch):
 
 
 @pytest.fixture
-def shared(app_client, monkeypatch):
-    """A client (public mode) with a fake storage, plus helpers to create links."""
+def shared(app_client, monkeypatch, store):
+    """A client (public mode) with memes a/b/other.jpg stored as `abc`, plus helpers to create links."""
     client = app_client()
-
-    async def stream(name, chunk_size=1024):
-        yield 3
-        yield b"abc"
-
-    client.app.state.app_instance = type("A", (), {"storage": type("S", (), {"async_stream_file": staticmethod(stream)})()})()
-    monkeypatch.setattr("asyncio.sleep", lambda *_: _noop())   # the 2 s brute-force delay is not under test
     engine = client.app.state.engine
+    with Session(engine) as session:
+        for name in NAMES:
+            meme = make_meme(name, content_type="image/jpeg", size=3)
+            store.put(meme.storage_key, b"abc")
+            session.add(meme)
+        session.commit()
+    client.app.state.app_instance = type("A", (), {"store": store})()
+    monkeypatch.setattr("asyncio.sleep", lambda *_: _noop())   # the 2 s brute-force delay is not under test
 
     class Helper:
         def get(self, filename, token):
-            return client.get(f"/memes/{filename}/shared", params={"token": token})
+            return client.get(f"/memes/{meme_id(filename)}/shared", params={"token": token})
+
+        def link(self, filename):
+            return client.get(f"/memes/{meme_id(filename)}/share-link").json()["url"].split("token=")[1]
 
         def legacy(self, filename="a.jpg", token="legacy-token", expires_at=NOW + datetime.timedelta(hours=1)):
             with Session(engine) as session:
-                session.add(FileShareToken(filename=filename, token_hash=CHEAP.hash(token), created_by="u", expires_at=expires_at))
+                session.add(FileShareToken(meme_id=meme_id(filename), token_hash=CHEAP.hash(token), created_by="u", expires_at=expires_at))
                 session.commit()
             return token
 
@@ -64,18 +70,18 @@ async def _noop():
 
 
 def test_a_created_link_works_without_any_hashing_on_use(shared, argon_calls):
-    url = shared.client.get("/memes/a.jpg/share-link").json()["url"]
-    token = url.split("token=")[1]
+    token = shared.link("a.jpg")
     argon_calls.clear()
 
-    assert shared.get("a.jpg", token).status_code == 200
+    first = shared.get("a.jpg", token)
+    assert first.status_code == 200 and first.content == b"abc"
     assert shared.get("a.jpg", token).status_code == 200
     assert argon_calls == []
     assert shared.rows()[0].used_count == 2
 
 
 def test_wrong_token_expired_token_and_other_file_are_refused_without_hashing(shared, argon_calls):
-    token = shared.client.get("/memes/a.jpg/share-link").json()["url"].split("token=")[1]
+    token = shared.link("a.jpg")
     with Session(shared.client.app.state.engine) as session:
         row = session.exec(select(FileShareToken)).one()
         row.expires_at = NOW - datetime.timedelta(minutes=1)
@@ -112,15 +118,40 @@ def test_legacy_fallback_only_considers_unexpired_links_of_that_file(shared, arg
 
 
 def test_a_digest_match_does_not_authorise_a_different_file(shared):
-    token = shared.client.get("/memes/a.jpg/share-link").json()["url"].split("token=")[1]
+    token = shared.link("a.jpg")
 
     assert shared.get("other.jpg", token).status_code == 403
+
+
+def test_a_share_link_for_a_missing_meme_is_a_404(shared):
+    assert shared.client.get(f"/memes/{meme_id('ghost.jpg')}/share-link").status_code == 404
+    assert shared.rows() == []
+
+
+def test_a_valid_link_whose_file_vanished_from_the_store_is_a_404(shared, store):
+    token = shared.link("a.jpg")
+    store.delete(make_meme("a.jpg").storage_key)
+
+    assert shared.get("a.jpg", token).status_code == 404
+
+
+def test_deleting_a_meme_deletes_its_share_tokens(shared):
+    shared.link("a.jpg")
+    shared.link("a.jpg")
+    survivor = shared.link("b.jpg")
+
+    with Session(shared.client.app.state.engine) as session:
+        session.delete(session.get(Meme, meme_id("a.jpg")))
+        session.commit()
+
+    assert [row.meme_id for row in shared.rows()] == [meme_id("b.jpg")]
+    assert shared.get("b.jpg", survivor).status_code == 200
 
 
 def test_token_verification_runs_off_the_event_loop(shared, monkeypatch):
     seen = []
 
-    def fake_verify(token, filename, engine):
+    def fake_verify(token, meme_id, engine):
         try:
             asyncio.get_running_loop()
             seen.append("on-loop")

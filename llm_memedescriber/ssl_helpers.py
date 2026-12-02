@@ -11,7 +11,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.backends import default_backend
 
-from llm_memedescriber.constants import CERT_REGENERATION_THRESHOLD_DAYS
+from llm_memedescriber.constants import CERT_REGENERATION_THRESHOLD_DAYS, DATA_DIR
 
 logger = logging.getLogger(__name__)
 
@@ -116,13 +116,13 @@ def _is_self_signed_cert(cert_path: str) -> bool:
         return False
 
 
-def get_or_create_self_signed_cert(cert_dir: str = "/data/certs", hostname: str = "localhost", key_size: int = 4096, encrypt_key: bool = False) -> tuple[str, str]:
+def get_or_create_self_signed_cert(cert_dir: str | None = None, hostname: str = "localhost", key_size: int = 4096, encrypt_key: bool = False) -> tuple[str, str]:
     """Get or create a self-signed certificate for development/testing.
     
     Regenerates the certificate if it expires within CERT_REGENERATION_THRESHOLD_DAYS.
     
     Args:
-        cert_dir: Directory to store certificates (default: /data/certs)
+        cert_dir: Directory to store certificates (default: certs/ under DATA_DIR)
         hostname: Hostname for the certificate CN (default: localhost)
         key_size: RSA key size in bits (default: 4096)
         encrypt_key: Whether to encrypt the private key with a passphrase (default: False)
@@ -133,6 +133,7 @@ def get_or_create_self_signed_cert(cert_dir: str = "/data/certs", hostname: str 
     Raises:
         RuntimeError: If certificate generation fails
     """
+    cert_dir = cert_dir or os.path.join(DATA_DIR, "certs")
     cert_dir_path = Path(cert_dir)
     cert_path = cert_dir_path / "server.crt"
     key_path = cert_dir_path / "server.key"

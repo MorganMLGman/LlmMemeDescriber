@@ -4,12 +4,12 @@ import logging
 import os
 import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic_settings import BaseSettings
 from pydantic import field_validator, model_validator, ValidationError, ConfigDict, SecretStr
 
-from .constants import DEFAULT_PREVIEW_WORKERS, DEFAULT_STORAGE_CONCURRENCY, DEFAULT_STORAGE_WORKERS
+from .constants import DEFAULT_PREVIEW_WORKERS, INBOX_SETTLE_SECONDS, MAX_UPLOAD_BYTES, SYSTEM_DEFAULT_SSL_PATHS
 
 logger = logging.getLogger(__name__)
 
@@ -23,18 +23,25 @@ class Settings(BaseSettings):
     google_genai_api_key: SecretStr | None = None
     google_genai_model: str = "gemini-3-flash-preview"
     database_url: SecretStr | None = None  # postgresql://user:password@host:5432/db (carries the password, hence a secret)
-    webdav_url: str | None = None
-    webdav_username: SecretStr | None = None
-    webdav_password: SecretStr | None = None
-    webdav_path: str | None = None
+
+    # Where the media files live: a directory (mount a volume there) or an S3 bucket (any S3-compatible service).
+    storage_backend: Literal["local", "s3"] = "local"
+    media_dir: str = "/media"
+    s3_bucket: str | None = None
+    s3_prefix: str = ""
+    s3_endpoint_url: str | None = None  # set for MinIO, Ceph, R2...; leave unset for AWS
+    s3_region: str | None = None
+    s3_access_key_id: SecretStr | None = None  # unset = boto3's default credential chain (env, instance role...)
+    s3_secret_access_key: SecretStr | None = None
+    inbox_settle_seconds: int = INBOX_SETTLE_SECONDS  # an inbox file modified more recently than this is left for the next sync
+    max_upload_bytes: int = MAX_UPLOAD_BYTES  # per file; a proxy in front should cap the whole request body too
+
     run_interval: str = "15min"
     timezone: str = "UTC"
     max_generation_attempts: int = 3
     auto_start_worker: bool = True
 
     # Throughput knobs (see docker-compose.example.yml)
-    storage_workers: int = DEFAULT_STORAGE_WORKERS  # threads in the WebDAV worker pool
-    storage_concurrency: int = DEFAULT_STORAGE_CONCURRENCY  # storage/ffmpeg calls allowed at once
     preview_workers: int = DEFAULT_PREVIEW_WORKERS  # parallel thumbnails during startup pre-generation
     sync_max_records: int | None = None  # per sync cycle: max new files added and max descriptions generated; unset or 0 = no limit
     
@@ -89,7 +96,7 @@ class Settings(BaseSettings):
             raise ValueError("max_generation_attempts must be <= 10")
         return int(v)
 
-    @field_validator("storage_workers", "storage_concurrency", "preview_workers", "sync_max_records", mode="before")
+    @field_validator("preview_workers", "sync_max_records", mode="before")
     @classmethod
     def parse_throughput_knob(cls, v, info):
         """Empty = default; whole numbers only. sync_max_records: 0 means no limit, the others need >= 1."""
@@ -132,6 +139,16 @@ class Settings(BaseSettings):
 
         return self
     
+    @model_validator(mode="after")
+    def validate_storage(self):
+        """An S3 backend needs a bucket, and credentials come as a pair or not at all."""
+        if self.storage_backend == "s3":
+            if not self.s3_bucket:
+                raise ValueError("s3_bucket is required when storage_backend is s3. Set S3_BUCKET.")
+            if bool(self.s3_access_key_id) != bool(self.s3_secret_access_key):
+                raise ValueError("s3_access_key_id and s3_secret_access_key must be set together")
+        return self
+
     @model_validator(mode="after")
     def validate_csrf_secret(self):
         """Require csrf_secret when authentication is enabled."""
@@ -186,7 +203,7 @@ class Settings(BaseSettings):
             logger.info("  Redirect URI: %s", self.oidc_redirect_uri)
             logger.info("  Scopes: %s", self.oidc_scopes)
 
-    @field_validator("google_genai_api_key", "database_url", "webdav_url", "webdav_username", "webdav_password", "oidc_client_secret", "jwt_secret", "csrf_secret", mode="before")
+    @field_validator("google_genai_api_key", "database_url", "s3_access_key_id", "s3_secret_access_key", "oidc_client_secret", "jwt_secret", "csrf_secret", mode="before")
     @classmethod
     def _prefer_docker_secret(cls, v, info):
         """
@@ -223,14 +240,7 @@ class Settings(BaseSettings):
         if not v:
             return None
         
-        system_defaults = {
-            "/etc/ssl/certs/ca-certificates.crt",  # Debian/Ubuntu
-            "/etc/pki/tls/certs/ca-bundle.crt",    # CentOS/RHEL
-            "/etc/ssl/certs/ca-bundle.crt",        # OpenSUSE
-            "/etc/ssl/ca-bundle.pem",               # OpenSUSE
-        }
-        
-        if v in system_defaults:
+        if v in SYSTEM_DEFAULT_SSL_PATHS:
             logger.debug("Ignoring system default SSL path for %s: %s", info.field_name, v)
             return None
         
@@ -296,7 +306,7 @@ def configure_logging(settings: Settings | None = None):
 
     logger.info("Logging configured; root level=%s", logging.getLevelName(root.level))
 
-    noisy = ['httpx', 'httpcore', 'webdav4', 'urllib3']
+    noisy = ['httpx', 'httpcore', 'boto3', 'botocore', 's3transfer', 'urllib3']
     for n in noisy:
         logging.getLogger(n).setLevel(logging.WARNING)
 

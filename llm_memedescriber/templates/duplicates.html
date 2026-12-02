@@ -56,6 +56,9 @@
 {% block extra_scripts %}
 <script src="/static/app.js?v=4"></script>
 <script>
+    // id -> display name, filled when the groups are rendered (used in confirm dialogs)
+    const memeNames = {};
+
     document.addEventListener('DOMContentLoaded', function() {
         const container = document.getElementById('duplicatesPageInner');
         container.innerHTML = '<div class="spinner-border" role="status"><span class="visually-hidden">Loading...</span></div>';
@@ -92,18 +95,19 @@
 
                     group.memes.forEach((meme) => {
                         const preview = meme.preview_url || '';
-                        const isPrimary = meme.filename === group.primary_filename;
+                        const isPrimary = meme.id === group.primary_id;
+                        memeNames[meme.id] = meme.filename;
                         const statusBadge = isPrimary ? 
                             '<span class="badge bg-success">Keep (Primary)</span>' : 
                             '<span class="badge bg-danger">Delete</span>';
                         
-                        html += `<tr>`;
+                        html += `<tr data-meme-id="${meme.id}">`;
                         // file column
                         html += `<td>`;
                         html += `<div class="d-flex align-items-center gap-3">`;
-                        html += `<img src="${preview}" style="height:60px;width:80px;object-fit:cover;border-radius:6px;cursor:pointer;" onclick="openPreview('${meme.filename.replace(/'/g, "\\'")}'); return false;" alt="preview">`;
+                        html += `<img src="${preview}" style="height:60px;width:80px;object-fit:cover;border-radius:6px;cursor:pointer;" onclick="openPreview('${meme.id}'); return false;" alt="preview">`;
                         html += `<div class="flex-grow-1">`;
-                        html += `<a href="#" onclick="openPreview('${meme.filename.replace(/'/g, "\\'")}'); return false;" class="fw-semibold">${meme.filename.length>60? meme.filename.substring(0,60)+'...': meme.filename}</a>`;
+                        html += `<a href="#" onclick="openPreview('${meme.id}'); return false;" class="fw-semibold">${escapeHtml(meme.filename.length>60? meme.filename.substring(0,60)+'...': meme.filename)}</a>`;
                         html += `</div></div>`;
                         html += `</td>`;
                         // size column
@@ -116,9 +120,9 @@
                     html += `</tbody></table></div>`;
                     // group actions - simplified
                     html += `<div class="mt-2 d-flex gap-2">`;
-                    html += `<button class="btn btn-sm btn-success" onclick="mergeGroupAll(${group.group_id}, '${group.primary_filename.replace(/'/g, "\\'")}')">Merge All</button>`;
-                    html += `<button class="btn btn-sm btn-warning" onclick="markGroupNotDuplicate(${group.group_id}, '${group.primary_filename.replace(/'/g, "\\'")}')">Mark as Not Duplicate</button>`;
-                    html += `<button class="btn btn-sm btn-danger" onclick="deleteGroupDuplicates(${group.group_id}, '${group.primary_filename.replace(/'/g, "\\'")}')">Delete All Duplicates</button>`;
+                    html += `<button class="btn btn-sm btn-success" onclick="mergeGroupAll(${group.group_id}, '${group.primary_id}')">Merge All</button>`;
+                    html += `<button class="btn btn-sm btn-warning" onclick="markGroupNotDuplicate(${group.group_id}, '${group.primary_id}')">Mark as Not Duplicate</button>`;
+                    html += `<button class="btn btn-sm btn-danger" onclick="deleteGroupDuplicates(${group.group_id}, '${group.primary_id}')">Delete All Duplicates</button>`;
                     html += `</div>`;
 
                     html += `</div></div>`;
@@ -133,52 +137,49 @@
     });
     
     // Handlers for group actions - simplified version
-    window.mergeGroupAll = async function(groupId, primaryFilename) {
-        if (!confirm(`Merge all duplicates into ${primaryFilename}? This will keep only the largest file and merge all metadata.`)) return;
-        
-        // Get all filenames from this group
+    // Ids of the non-primary memes in a group, read from the row data attributes
+    function groupDuplicateIds(groupId, primaryId) {
         const rows = document.querySelectorAll(`tbody#group-${groupId} tr`);
-        const allFilenames = Array.from(rows).map(row => {
-            const link = row.querySelector('a');
-            return link ? link.textContent.trim() : null;
-        }).filter(f => f && f !== primaryFilename);
+        return Array.from(rows).map(row => row.dataset.memeId).filter(id => id && id !== primaryId);
+    }
+
+    window.mergeGroupAll = async function(groupId, primaryId) {
+        if (!confirm(`Merge all duplicates into ${memeNames[primaryId] || primaryId}? This will keep only the largest file and merge all metadata.`)) return;
         
-        if (allFilenames.length === 0) {
+        const duplicateIds = groupDuplicateIds(groupId, primaryId);
+        
+        if (duplicateIds.length === 0) {
             alert('No duplicates to merge');
             return;
         }
         
         // Always merge all metadata sources
-        await mergeDuplicates(primaryFilename, allFilenames, allFilenames);
+        await mergeDuplicates(primaryId, duplicateIds, duplicateIds);
     };
 
-    window.markGroupNotDuplicate = async function(groupId, primaryFilename) {
+    window.markGroupNotDuplicate = async function(groupId, primaryId) {
         if (!confirm('Mark this group as not duplicate? This will create pairwise exceptions for the selected primary.')) return;
 
         try {
-            const resp = await fetch(`/memes/${encodeURIComponent(primaryFilename)}/mark-not-duplicate`, { method: 'POST' });
+            const resp = await fetch(`/memes/${primaryId}/mark-not-duplicate`, { method: 'POST' });
             if (!resp.ok) throw new Error('Failed to mark group as not duplicate');
             const data = await resp.json();
             console.debug('mark-not-duplicate response', data);
             showSuccess('Group marked as not duplicate (pairwise exceptions created)');
             setTimeout(() => location.reload(), 400);
         } catch (e) {
-            console.error('mark not duplicate failed for', primaryFilename, e);
+            console.error('mark not duplicate failed for', primaryId, e);
             showError('Failed to mark group as not duplicate');
         }
     };
 
-    window.deleteGroupDuplicates = async function(groupId, primaryFilename) {
-        if (!confirm(`Delete all duplicates from this group except "${primaryFilename}"? This cannot be undone.`)) return;
+    window.deleteGroupDuplicates = async function(groupId, primaryId) {
+        if (!confirm(`Delete all duplicates from this group except "${memeNames[primaryId] || primaryId}"? This cannot be undone.`)) return;
 
         try {
-            const rows = document.querySelectorAll(`tbody#group-${groupId} tr`);
-            const allFilenames = Array.from(rows).map(row => {
-                const link = row.querySelector('a');
-                return link ? link.textContent.trim() : null;
-            }).filter(f => f && f !== primaryFilename);
+            const duplicateIds = groupDuplicateIds(groupId, primaryId);
             
-            if (allFilenames.length === 0) {
+            if (duplicateIds.length === 0) {
                 alert('No duplicates to delete');
                 return;
             }
@@ -187,8 +188,8 @@
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
-                    primary_filename: primaryFilename,
-                    duplicate_filenames: allFilenames,
+                    primary_id: primaryId,
+                    duplicate_ids: duplicateIds,
                     merge_metadata: false
                 })
             });
@@ -203,44 +204,37 @@
             showSuccess(`Deleted ${data.deleted_count} duplicate(s)`);
             setTimeout(() => location.reload(), 400);
         } catch (e) {
-            console.error('delete group duplicates failed for', primaryFilename, e);
+            console.error('delete group duplicates failed for', primaryId, e);
             showError('Failed to delete duplicates: ' + e.message);
         }
     };
 
-    window.openPreview = function(filename) {
+    window.openPreview = async function(memeId) {
         try {
-            // Remove quotes if filename is JSON stringified
-            filename = typeof filename === 'string' ? filename.replace(/^"|"$/g, '') : filename;
-            
-            const isVideo = /\.(mp4|webm|mov|mkv|avi|flv)$/i.test(filename);
+            // The group listing has no content type, so fetch the meme itself.
+            const metaResponse = await fetch(`/memes/${memeId}`);
+            if (!metaResponse.ok) throw new Error('Meme not found');
+            const meme = await metaResponse.json();
+
+            const isVideo = (meme.content_type || '').startsWith('video/');
             const imageElement = document.getElementById('previewImage');
             const videoElement = document.getElementById('previewVideo');
             const videoSource = document.getElementById('previewVideoSource');
             const titleEl = document.getElementById('previewTitle');
 
-            titleEl.textContent = filename;
+            titleEl.textContent = meme.filename;
 
             if (isVideo) {
                 imageElement.style.display = 'none';
                 videoElement.style.display = 'block';
 
-                videoSource.src = `/memes/${encodeURIComponent(filename)}/download`;
-
-                const ext = filename.split('.').pop().toLowerCase();
-                const mimeTypes = {
-                    'mp4': 'video/mp4',
-                    'webm': 'video/webm',
-                    'mkv': 'video/x-matroska',
-                    'avi': 'video/x-msvideo',
-                    'flv': 'video/x-flv'
-                };
-                videoSource.type = mimeTypes[ext] || 'video/mp4';
+                videoSource.src = `/memes/${memeId}/download`;
+                videoSource.type = meme.content_type;
                 videoElement.load();
             } else {
                 videoElement.style.display = 'none';
                 imageElement.style.display = 'block';
-                imageElement.src = `/memes/${encodeURIComponent(filename)}/preview?size=600`;
+                imageElement.src = `/memes/${memeId}/preview?size=600`;
             }
 
             const modal = new bootstrap.Modal(document.getElementById('previewModal'));

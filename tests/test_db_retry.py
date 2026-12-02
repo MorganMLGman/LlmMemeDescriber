@@ -11,12 +11,13 @@ from llm_memedescriber.main import App
 from llm_memedescriber.models import Meme
 from sqlmodel import Session, select
 
+from tests._helpers import make_meme
+
 
 @pytest.fixture
-def app(make_engine):
-    settings = SimpleNamespace(webdav_url="http://dav.test", webdav_path="/m", google_genai_model="m",
-                               sync_max_records=None, max_generation_attempts=3)
-    return App(settings, SimpleNamespace(), engine=make_engine())
+def app(make_engine, store):
+    settings = SimpleNamespace(google_genai_model="m", sync_max_records=None, max_generation_attempts=3)
+    return App(settings, store, engine=make_engine())
 
 
 def deadlock():
@@ -55,7 +56,7 @@ def test_a_non_transient_error_is_not_retried(app):
 
 
 def test_timestamps_come_back_timezone_aware(db_session):
-    db_session.add(Meme(filename="t.png"))
+    db_session.add(make_meme("t.png"))
     db_session.commit()
     db_session.expire_all()
 
@@ -77,7 +78,7 @@ def test_sessions_run_in_utc_even_when_the_database_defaults_to_another_zone(mak
         with engine.connect() as conn:
             assert conn.execute(text("SHOW timezone")).scalar() == "UTC"
         with Session(engine) as session:
-            session.add(Meme(filename="tz.png"))
+            session.add(make_meme("tz.png"))
             session.commit()
             session.expire_all()
             assert session.exec(select(Meme)).one().created_at.utcoffset().total_seconds() == 0

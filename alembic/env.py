@@ -19,7 +19,8 @@ from llm_memedescriber.models import (
     BasicAuthUser,
     UserToken,
     FileShareToken,
-    AuditLog
+    AuditLog,
+    AppSetting,
 )
 
 # this is the Alembic Config object, which provides

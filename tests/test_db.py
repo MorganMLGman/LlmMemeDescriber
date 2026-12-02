@@ -2,15 +2,16 @@ import pytest
 from sqlmodel import Session, select
 
 from llm_memedescriber import config
-from llm_memedescriber.db import init_db, get_meme_by_filename, get_stats, postgres_url
+from llm_memedescriber.db import init_db, get_stats, postgres_url
 from llm_memedescriber.models import Meme
+from tests._helpers import make_meme
 
 
 def test_init_db_migrates_an_empty_database_and_returns_a_usable_engine(make_database):
     eng = init_db(make_database(migrated=False))
 
     with Session(eng) as s:
-        s.add(Meme(filename='f.db'))
+        s.add(make_meme('f.db'))
         s.commit()
         assert s.exec(select(Meme)).one().filename == 'f.db'
 
@@ -47,28 +48,14 @@ def test_postgres_url_selects_the_psycopg_3_driver(given, expected):
     assert postgres_url(given) == expected
 
 
-def test_get_meme_by_filename_returns_expected(db_session: Session):
-    s = db_session
-    m = Meme(filename='findme.png', description='desc')
-    s.add(m)
-    s.commit()
-
-    found = get_meme_by_filename(s, 'findme.png')
-    assert found is not None
-    assert found.filename == 'findme.png'
-
-    not_found = get_meme_by_filename(s, 'noexist.png')
-    assert not_found is None
-
-
 def test_get_stats_computes_aggregates(db_session: Session):
     s = db_session
     items = [
-        Meme(filename='a.png', status='filled'),
-        Meme(filename='b.png', status='filled'),
-        Meme(filename='c.png', status='pending'),
-        Meme(filename='d.png', status='failed'),
-        Meme(filename='e.png', status='unsupported'),
+        make_meme('a.png', status='filled'),
+        make_meme('b.png', status='filled'),
+        make_meme('c.png', status='pending'),
+        make_meme('d.png', status='failed'),
+        make_meme('e.png', status='unsupported'),
     ]
     for m in items:
         s.add(m)

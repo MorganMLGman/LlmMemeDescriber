@@ -5,7 +5,6 @@ description = "Describes memes from a WebDAV share with Google Gemini and serves
 requires-python = ">=3.14"
 dependencies = [
     "google-genai>=1.56.0",
-    "webdav4>=0.10.0",
     "pydantic-settings>=2.12.0",
     "sqlmodel>=0.0.31",
     "sqlalchemy>=2.0.45",
@@ -26,6 +25,7 @@ dependencies = [
     "argon2-cffi>=23.0.0",
     "psycopg[binary]>=3.2",
     "boto3>=1.35",
+    "python-multipart>=0.0.34",
 ]
 
 [dependency-groups]

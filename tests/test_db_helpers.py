@@ -5,6 +5,7 @@ from sqlmodel import Session, create_engine, select
 import llm_memedescriber.db_helpers as db_helpers
 from llm_memedescriber.db_helpers import session_scope
 from llm_memedescriber.models import Meme
+from tests._helpers import make_meme
 
 UNREACHABLE_URL = "postgresql+psycopg://nobody:nothing@127.0.0.1:1/none"
 
@@ -72,7 +73,7 @@ def test_session_scope_commits_and_persists(make_engine):
     engine = make_engine()
 
     with session_scope(engine) as sess:
-        sess.add(Meme(filename="persisted.png"))
+        sess.add(make_meme("persisted.png"))
         sess.commit()
 
     with Session(engine) as s:
@@ -84,7 +85,7 @@ def test_session_scope_does_not_persist_without_commit(make_engine):
 
     with pytest.raises(RuntimeError):
         with session_scope(engine) as sess:
-            sess.add(Meme(filename="notpersisted.png"))
+            sess.add(make_meme("notpersisted.png"))
             raise RuntimeError("boom")  # exits without committing
 
     with Session(engine) as s:

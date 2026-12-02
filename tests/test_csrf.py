@@ -3,9 +3,10 @@ import pytest
 from sqlmodel import Session
 
 from llm_memedescriber.auth import get_password_hasher
-from llm_memedescriber.models import BasicAuthUser, Meme
+from llm_memedescriber.models import BasicAuthUser
+from tests._helpers import make_meme, meme_id
 
-MUTATION = ("PATCH", "/memes/a.jpg", {"category": "x"})
+MUTATION = ("PATCH", f"/memes/{meme_id('a.jpg')}", {"category": "x"})
 
 
 @pytest.fixture
@@ -13,7 +14,7 @@ def client(app_client):
     client = app_client(PUBLIC_MODE="false", BASIC_AUTH="true", JWT_SECRET="j" * 40, CSRF_SECRET="c" * 40)
     with Session(client.app.state.engine) as session:
         session.add(BasicAuthUser(username="bob", password_hash=get_password_hasher().hash("pw")))
-        session.add(Meme(filename="a.jpg", status="filled"))
+        session.add(make_meme("a.jpg", status="filled"))
         session.commit()
     assert client.post("/auth/basic-login", json={"username": "bob", "password": "pw"}).status_code == 200
     return client
@@ -79,7 +80,7 @@ def test_public_mode_is_not_checked(app_client):
     client = app_client()  # public mode
     from llm_memedescriber.models import Meme as _Meme
     with Session(client.app.state.engine) as session:
-        session.add(_Meme(filename="a.jpg", status="filled"))
+        session.add(make_meme("a.jpg", status="filled"))
         session.commit()
     client.cookies.set("auth_token", "anything")
 

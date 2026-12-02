@@ -1,10 +1,30 @@
 """MAX_GENERATION_ATTEMPTS: the worker stops retrying a failing file; rate limiting never counts as an attempt."""
+import random
+from io import BytesIO
 from types import SimpleNamespace
 
+import pytest
+from PIL import Image
 from sqlmodel import Session, select
 
+from llm_memedescriber import search
+from llm_memedescriber.layout import INBOX_PREFIX
 from llm_memedescriber.main import App
 from llm_memedescriber.models import Meme
+from tests._helpers import make_meme
+
+
+@pytest.fixture(autouse=True)
+def index_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(search, "INDEX_DIR", str(tmp_path / "index"))
+
+
+def png():
+    rnd = random.Random("a.png")
+    image = Image.frombytes("RGB", (24, 24), bytes(rnd.randrange(256) for _ in range(24 * 24 * 3)))
+    out = BytesIO()
+    image.save(out, "PNG")
+    return out.getvalue()
 
 
 class FailingModels:
@@ -17,15 +37,15 @@ class FailingModels:
         raise RuntimeError(self.message)
 
 
-def _app(make_engine, message, max_attempts=3):
+def _app(make_engine, store, message, max_attempts=3, inbox=True):
+    """An App with one file, a.png, waiting in the inbox (or none when `inbox` is False)."""
     engine = make_engine()
     models = FailingModels(message)
-    settings = SimpleNamespace(webdav_url="http://dav.test", webdav_path="/m", google_genai_model="m",
-                               sync_max_records=None, max_generation_attempts=max_attempts)
-    storage = SimpleNamespace(list_files=lambda path, recursive=False: [{"name": "a.png", "is_dir": False}],
-                              download_file=lambda name: b"\x89PNG")
-    app = App(settings, storage, genai_client=SimpleNamespace(models=models), engine=engine)
-    app._compute_phashes = lambda names: None
+    settings = SimpleNamespace(google_genai_model="m", sync_max_records=None, max_generation_attempts=max_attempts,
+                               inbox_settle_seconds=0)
+    if inbox:
+        store.put(INBOX_PREFIX + "a.png", png())
+    app = App(settings, store, genai_client=SimpleNamespace(models=models), engine=engine)
     return app, engine, models
 
 
@@ -34,8 +54,8 @@ def _meme(engine):
         return session.exec(select(Meme)).one()
 
 
-def test_worker_gives_up_after_max_attempts(make_engine):
-    app, engine, models = _app(make_engine, "boom")
+def test_worker_gives_up_after_max_attempts(make_engine, store):
+    app, engine, models = _app(make_engine, store, "boom")
 
     results = [app._sync_and_process_impl() for _ in range(5)]
 
@@ -45,12 +65,12 @@ def test_worker_gives_up_after_max_attempts(make_engine):
     assert [r["exhausted"] for r in results] == [0, 0, 0, 1, 1]
 
 
-def test_a_forced_retry_resets_the_budget(make_engine):
-    app, engine, models = _app(make_engine, "boom", max_attempts=1)
+def test_a_forced_retry_resets_the_budget(make_engine, store):
+    app, engine, models = _app(make_engine, store, "boom", max_attempts=1)
     app._sync_and_process_impl()
     assert app._sync_and_process_impl()["exhausted"] == 1
 
-    with Session(engine) as session:  # what POST /memes/{filename}/force-description does first
+    with Session(engine) as session:  # what POST /memes/{meme_id}/force-description does first
         meme = session.exec(select(Meme)).one()
         meme.attempts, meme.last_error, meme.status = 0, None, "pending"
         session.add(meme)
@@ -60,8 +80,8 @@ def test_a_forced_retry_resets_the_budget(make_engine):
     assert models.calls == 2
 
 
-def test_rate_limiting_does_not_use_up_attempts(make_engine):
-    app, engine, models = _app(make_engine, "429 Too Many Requests (rate limit)")
+def test_rate_limiting_does_not_use_up_attempts(make_engine, store):
+    app, engine, models = _app(make_engine, store, "429 Too Many Requests (rate limit)")
 
     for _ in range(6):
         app._sync_and_process_impl()
@@ -71,8 +91,8 @@ def test_rate_limiting_does_not_use_up_attempts(make_engine):
     assert meme.attempts == 0 and meme.last_error and "429" in meme.last_error
 
 
-def test_empty_json_object_is_a_failed_attempt_not_a_success(make_engine):
-    app, engine, _ = _app(make_engine, "unused")
+def test_empty_json_object_is_a_failed_attempt_not_a_success(make_engine, store):
+    app, engine, _ = _app(make_engine, store, "unused")
     app.genai_client = SimpleNamespace(models=SimpleNamespace(generate_content=lambda **kw: SimpleNamespace(content="{}")))
     app._sync_and_process_impl()
 
@@ -80,121 +100,25 @@ def test_empty_json_object_is_a_failed_attempt_not_a_success(make_engine):
     assert meme.last_error == "no_json_extracted" and meme.attempts == 1 and meme.status == "pending"
 
 
-def test_overlapping_sync_returns_the_same_keys_as_a_real_one(make_engine):
-    app, _, _ = _app(make_engine, "boom")
+def test_overlapping_sync_returns_the_same_keys_as_a_real_one(make_engine, store):
+    app, _, _ = _app(make_engine, store, "boom")
     real = set(app._sync_and_process_impl())
     app._sync_lock.acquire()
 
     assert set(app.sync_and_process()) == real
 
 
-class MkvStorage:
-    def __init__(self):
-        self.transcoded = []
-        self.deleted = []
-
-    def list_files(self, path, recursive=False):
-        return [{"name": n, "is_dir": False} for n in ("failing.mkv", "exhausted.mkv", "unsupported.mkv", "described.mkv")]
-
-    def download_file(self, name):
-        return b"x"
-
-    def transcode_mkv_to_mp4(self, name):
-        self.transcoded.append(name)
-        return b"mp4", name.rsplit(".", 1)[0] + ".mp4"
-
-    def upload_fileobj(self, name, data, overwrite=True):
-        pass
-
-    def delete_file(self, name):
-        self.deleted.append(name)
-
-
-def _mkv_app(make_engine):
-    app, engine, _ = _app(make_engine, "boom")
-    app.storage = MkvStorage()
-    with Session(engine) as session:
-        session.add(Meme(filename="failing.mkv", status="pending", attempts=1, last_error="x"))
-        session.add(Meme(filename="exhausted.mkv", status="pending", attempts=3, last_error="x"))
-        session.add(Meme(filename="unsupported.mkv", status="unsupported", attempts=1))
-        session.add(Meme(filename="gone.mkv", status="removed"))
-        session.add(Meme(filename="described.mkv", status="filled", attempts=5, description="d"))
-        session.commit()
-    return app, engine
-
-
-def test_bulk_transcoding_only_touches_described_files(make_engine):
-    app, engine = _mkv_app(make_engine)
-
-    result = app.transcode_existing_mkvs()
-
-    assert app.storage.transcoded == ["described.mkv"]   # undescribed ones go through _process_single_meme
-    assert result["transcoded"] == 1
-
-
-def test_a_failing_mkv_uses_one_attempt_per_sync_cycle(make_engine):
-    app, engine = _mkv_app(make_engine)
-    app.storage.transcode_mkv_to_mp4 = lambda name: (_ for _ in ()).throw(IOError("ffmpeg failed"))
-
-    app.sync_and_process()
-
-    with Session(engine) as session:
-        assert session.exec(select(Meme).where(Meme.filename == "failing.mkv")).one().attempts == 2   # 1 before + this cycle; it used to be 3
-
-
-def test_a_transcoded_file_starts_afresh_unless_it_is_already_described(make_engine):
-    app, engine = _mkv_app(make_engine)
-    assert app.transcode_and_replace_mkv("failing.mkv")["success"]
-    assert app.transcode_and_replace_mkv("described.mkv")["success"]
-
-    with Session(engine) as session:
-        rows = {m.filename: m for m in session.exec(select(Meme)).all()}
-    failing, described = rows["failing.mp4"], rows["described.mp4"]
-    assert (failing.status, failing.attempts, failing.last_error) == ("pending", 0, None)
-    assert (described.status, described.attempts, described.description) == ("filled", 5, "d")
-
-
-def test_transcoding_an_unsupported_mkv_row_gives_a_pending_mp4(make_engine):
-    app, engine = _mkv_app(make_engine)
-    assert app.transcode_and_replace_mkv("unsupported.mkv")["success"]
-
-    with Session(engine) as session:
-        meme = session.exec(select(Meme).where(Meme.filename == "unsupported.mp4")).one()
-    assert (meme.status, meme.attempts) == ("pending", 0)
-
-
-def test_a_successful_description_does_not_use_up_an_attempt(make_engine):
-    app, engine, _ = _app(make_engine, "unused")
+def test_a_successful_description_does_not_use_up_an_attempt(make_engine, store):
+    app, engine, _ = _app(make_engine, store, "unused", inbox=False)
     app.genai_client = SimpleNamespace(models=SimpleNamespace(generate_content=lambda **kw: SimpleNamespace(
         content='{"kategoria": "k", "opis": "o", "keywordy": "a", "tekst": "t"}')))
+    row = make_meme("a.png", status="pending", attempts=2, last_error="old")
+    store.put(row.storage_key, png())
     with Session(engine) as session:
-        session.add(Meme(filename="a.png", status="pending", attempts=2, last_error="old"))
+        session.add(row)
         session.commit()
 
     app._sync_and_process_impl()
 
     meme = _meme(engine)
     assert (meme.status, meme.attempts, meme.last_error) == ("filled", 2, "")
-
-
-def test_exclusive_conversion_refuses_while_a_sync_is_running_and_releases_the_lock(make_engine):
-    app, engine = _mkv_app(make_engine)
-    app._sync_lock.acquire()
-    busy = app.transcode_mkv_exclusively("failing.mkv")
-    app._sync_lock.release()
-
-    assert busy["success"] is False and busy["busy"] is True and app.storage.transcoded == []
-    assert app.transcode_mkv_exclusively("failing.mkv")["success"] is True
-    assert app._sync_lock.acquire(blocking=False)   # released again after the conversion
-
-
-def test_exclusive_conversion_releases_the_lock_when_the_conversion_raises(make_engine):
-    app, engine = _mkv_app(make_engine)
-    app.transcode_and_replace_mkv = lambda name: (_ for _ in ()).throw(RuntimeError("boom"))
-
-    try:
-        app.transcode_mkv_exclusively("failing.mkv")
-    except RuntimeError:
-        pass
-
-    assert app._sync_lock.acquire(blocking=False)

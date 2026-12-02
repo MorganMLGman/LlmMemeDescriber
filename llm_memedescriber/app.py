@@ -22,6 +22,6 @@ if os.path.isdir(static_dir):
 
 install_middleware(app, settings)
 
-# Order matters: dedup's static /memes/* paths must be registered before memes' /memes/{filename}.
+# Order matters: dedup's static /memes/* paths must be registered before memes' /memes/{meme_id}.
 for module in (ui, auth_routes, tokens, system, dedup, sharing, memes):
     app.include_router(module.router, dependencies=[Depends(verify_csrf)])
